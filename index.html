@@ -3,200 +3,78 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://*.functions.fnc.fr-par.scw.cloud https://accounts.google.com/gsi/; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: https:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
   <title>Ma Vidéothèque</title>
-
   <style>
-    body {
-      font-family: system-ui, sans-serif;
-      max-width: 600px;
-      margin: auto;
-      padding: 24px;
-      background: #111;
-      color: #eee;
-    }
-
-    h1 {
-      text-align: center;
-      margin-bottom: 35px;
-    }
-
-    label {
-      display: block;
-      margin-top: 20px;
-      margin-bottom: 8px;
-      font-weight: 600;
-    }
-
-    select,
-    textarea,
-    button {
-      width: 100%;
-      box-sizing: border-box;
-      padding: 14px;
-      border-radius: 10px;
-      font-size: 16px;
-    }
-
-    select,
-    textarea {
-      background: #222;
-      color: white;
-      border: 1px solid #444;
-    }
-
-    textarea {
-      min-height: 110px;
-      resize: vertical;
-    }
-
-    button {
-      margin-top: 20px;
-      border: 0;
-      cursor: pointer;
-      font-weight: 700;
-    }
-
-    #resultat {
-      margin-top: 30px;
-      line-height: 1.6;
-      white-space: pre-wrap;
-    }
-
-    #chargement {
-      display: none;
-      margin-top: 20px;
-      text-align: center;
-    }
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: auto; padding: 24px; background: #111; color: #eee; }
+    h1 { text-align: center; margin-bottom: 35px; }
+    h2 { font-size: 18px; margin-top: 40px; }
+    label { display: block; margin-top: 20px; margin-bottom: 8px; font-weight: 600; }
+    select, textarea, input, button { width: 100%; box-sizing: border-box; padding: 14px; border-radius: 10px; font-size: 16px; }
+    select, textarea, input { background: #222; color: white; border: 1px solid #444; }
+    input[inputmode="numeric"] { letter-spacing: 6px; text-align: center; font-size: 22px; }
+    textarea { min-height: 110px; resize: vertical; }
+    button { margin-top: 20px; border: 0; cursor: pointer; font-weight: 700; }
+    button.secondaire { background: transparent; color: #aaa; border: 1px solid #444; font-weight: 400; }
+    .separateur { text-align: center; color: #888; margin: 28px 0 16px; }
+    #google { display: flex; justify-content: center; min-height: 44px; }
+    #resultat { margin-top: 30px; line-height: 1.6; white-space: pre-wrap; }
+    .message { margin-top: 16px; min-height: 1.2em; color: #f9b; }
+    .message.ok { color: #9f9; }
+    #bonjour { text-align: center; color: #aaa; }
+    [hidden] { display: none !important; }
   </style>
 </head>
-
 <body>
-
   <h1>🎬 Ma Vidéothèque</h1>
 
-  <label for="membre">Qui regarde ?</label>
+  <!-- Écran de connexion -->
+  <section id="ecran-connexion" hidden>
+    <label for="profil">Qui es-tu ?</label>
+    <select id="profil"><option>Chargement...</option></select>
 
-  <select id="membre">
-    <option>Chargement...</option>
-  </select>
+    <label for="pin">Ton code PIN</label>
+    <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" pattern="[0-9]*" maxlength="12">
 
-  <label for="demande">Que veux-tu regarder ?</label>
+    <button id="btn-pin">Se connecter</button>
 
-  <textarea
-    id="demande"
-    placeholder="Ex. Un film sombre et prenant, pas trop long..."
-  ></textarea>
+    <div id="bloc-google" hidden>
+      <div class="separateur">ou</div>
+      <div id="google"></div>
+    </div>
+    <div id="msg-connexion" class="message" role="alert"></div>
+  </section>
 
-  <button id="chercher">
-    Trouve-moi un film
-  </button>
+  <!-- Application -->
+  <section id="ecran-app" hidden>
+    <p id="bonjour"></p>
 
-  <div id="chargement">
-    Je cherche dans la vidéothèque…
-  </div>
+    <label for="demande">Que veux-tu regarder ?</label>
+    <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
 
-  <div id="resultat"></div>
+    <button id="chercher">Trouve-moi un film</button>
+    <div id="chargement" hidden>Je cherche dans la vidéothèque…</div>
+    <div id="resultat"></div>
 
-  <script>
-    const membre = document.getElementById("membre");
-    const demande = document.getElementById("demande");
-    const bouton = document.getElementById("chercher");
-    const resultat = document.getElementById("resultat");
-    const chargement = document.getElementById("chargement");
-    const urlMembres = "https://videothequerposdf5o-videotheque-api.functions.fnc.fr-par.scw.cloud/membres";
+    <h2>Mon compte</h2>
+    <label for="nouveau-pin">Changer mon PIN (6 chiffres ou plus)</label>
+    <input id="nouveau-pin" type="password" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12">
+    <button id="btn-mon-pin" class="secondaire">Enregistrer mon PIN</button>
 
-async function chargerMembres() {
-  try {
-    const reponse = await fetch(urlMembres);
+    <div id="bloc-admin" hidden>
+      <label for="admin-membre">Définir le PIN d'un membre (son identifiant)</label>
+      <input id="admin-membre" list="liste-membres" autocomplete="off" placeholder="ex. julien">
+      <datalist id="liste-membres"></datalist>
+      <input id="admin-pin" type="password" placeholder="Nouveau PIN" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12" style="margin-top:8px">
+      <button id="btn-admin-pin" class="secondaire">Enregistrer ce PIN</button>
+    </div>
+    <div id="msg-compte" class="message" role="status"></div>
 
-    if (!reponse.ok) {
-      throw new Error("Erreur Make : " + reponse.status);
-    }
+    <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
+    <button id="btn-deconnexion-partout" class="secondaire">Déconnecter tous mes appareils</button>
+  </section>
 
-    const membres = await reponse.json();
-
-    membre.innerHTML = "";
-
-    membres.forEach(personne => {
-      const option = document.createElement("option");
-      option.value = personne["Prénom"];
-      option.textContent = personne["Prénom"];
-      membre.appendChild(option);
-    });
-
-    const membreSauve = localStorage.getItem("membre");
-
-    if (
-      membreSauve &&
-      [...membre.options].some(option => option.value === membreSauve)
-    ) {
-      membre.value = membreSauve;
-    } else if (membre.options.length > 0) {
-      localStorage.setItem("membre", membre.value);
-    }
-
-  } catch (erreur) {
-    membre.innerHTML = "";
-    const option = document.createElement("option");
-    option.textContent = "Impossible de charger les membres";
-    membre.appendChild(option);
-  }
-}
-
-chargerMembres();
-
-    // Mémorise le membre choisi sur ce téléphone
-    const membreSauve = localStorage.getItem("membre");
-
-    if (membreSauve) {
-      membre.value = membreSauve;
-    }
-
-    membre.addEventListener("change", () => {
-      localStorage.setItem("membre", membre.value);
-    });
-
-    bouton.addEventListener("click", async () => {
-      const texte = demande.value.trim();
-
-      if (!texte) {
-        resultat.textContent = "Dis-moi d'abord ce que tu as envie de regarder 🙂";
-        return;
-      }
-
-      localStorage.setItem("membre", membre.value);
-
-      resultat.textContent = "";
-      chargement.style.display = "block";
-      bouton.disabled = true;
-
-      try {
-      const urlWebhook = "https://videothequerposdf5o-videotheque-api.functions.fnc.fr-par.scw.cloud/recommandation";
-
-      const url =
-        urlWebhook +
-        "?membre=" + encodeURIComponent(membre.value) +
-        "&demande=" + encodeURIComponent(texte);
-
-      const reponse = await fetch(url);
-      
-      if (!reponse.ok) {
-        throw new Error("Erreur Make : " + reponse.status);
-      }
-      
-      const texteReponse = await reponse.text();
-      
-      resultat.textContent = texteReponse;
-
-      } catch (erreur) {
-        resultat.textContent =
-          "Impossible de contacter la vidéothèque.";
-      } finally {
-        chargement.style.display = "none";
-        bouton.disabled = false;
-      }
-    });
-  </script>
-
+  <script src="app.js"></script>
 </body>
 </html>
