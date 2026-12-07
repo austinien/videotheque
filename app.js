@@ -3,7 +3,7 @@
 "use strict";
 
 const API = "https://videothequerposdf5o-videotheque-api.functions.fnc.fr-par.scw.cloud";
-const GOOGLE_CLIENT_ID = "A_REMPLIR.apps.googleusercontent.com"; // voir docs/authentification.md
+const GOOGLE_CLIENT_ID = "954999876781-rqpp07n2mmjb1l65ri3f0sp9fpe6pvpk.apps.googleusercontent.com"; // public, pas un secret
 
 const $ = (id) => document.getElementById(id);
 const CLE_JETON = "videotheque.jeton";
