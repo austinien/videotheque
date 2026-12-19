@@ -13,7 +13,6 @@
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 // Secrets :
 //   SESSION_SECRET      >= 32 caractères aléatoires (signature des jetons)
-//   PIN_PEPPER          >= 32 caractères aléatoires (mélangé au PIN avant scrypt)
 //   AIRTABLE_TOKEN      jeton personnel Airtable limité à la base
 //   MAKE_RECOMMANDATION_URL
 //   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
@@ -24,11 +23,7 @@ import crypto from "node:crypto";
 export { handle };
 
 // ---------- Réglages ----------
-const PIN_MIN = 6;
-const PIN_MAX = 12;
-const ECHECS_MAX_COMPTE = 5; // essais PIN ratés avant blocage du compte
-const BLOCAGE_MINUTES = 15;
-const ECHECS_MAX_IP = 20; // connexions ratées par IP et par heure
+const ECHECS_MAX_IP = 20; // connexions Google refusées par IP et par heure
 const DEMANDE_MAX = 500;
 const TABLE_ACCES = "ACCES";
 const TABLE_COMPTEURS = "COMPTEURS";
@@ -38,12 +33,9 @@ const F = {
   prenom: "Prénom",
   actif: "Actif",
   admin: "Admin",
-  hashPin: "Hash PIN",
   email: "Email Google",
   sub: "Google sub",
   version: "Version session",
-  echecs: "Échecs PIN",
-  bloque: "Bloqué jusqu'à",
   // table COMPTEURS
   cle: "Clé",
   nombre: "Nombre",
@@ -89,8 +81,6 @@ async function handle(event) {
     const methode = event.httpMethod;
     const ip = ipClient(headers);
 
-    if (route === "membres" && methode === "GET") return json(200, await listerMembres());
-    if (route === "connexion-pin" && methode === "POST") return json(200, await connexionPin(lireCorps(event), ip));
     if (route === "connexion-google" && methode === "POST") return json(200, await connexionGoogle(lireCorps(event), ip));
 
     // ----- Routes protégées : le membre vient TOUJOURS de la session -----
@@ -105,7 +95,6 @@ async function handle(event) {
         body: texte,
       };
     }
-    if (route === "definir-pin" && methode === "POST") return json(200, await definirPin(session, lireCorps(event)));
     if (route === "analyser-photo" && methode === "POST")
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
@@ -119,15 +108,13 @@ async function handle(event) {
 }
 
 function verifierConfiguration() {
-  const manquants = ["ALLOWED_ORIGIN", "AIRTABLE_BASE_ID", "AIRTABLE_TOKEN", "SESSION_SECRET", "PIN_PEPPER"].filter(
-    (k) => !env(k)
-  );
+  const manquants = ["ALLOWED_ORIGIN", "AIRTABLE_BASE_ID", "AIRTABLE_TOKEN", "SESSION_SECRET"].filter((k) => !env(k));
   if (manquants.length) {
     console.error("Configuration incomplète :", manquants.join(", "));
     throw new HttpError(500, "Passerelle mal configurée");
   }
-  if (env("SESSION_SECRET").length < 32 || env("PIN_PEPPER").length < 32) {
-    console.error("SESSION_SECRET et PIN_PEPPER doivent faire au moins 32 caractères");
+  if (env("SESSION_SECRET").length < 32) {
+    console.error("SESSION_SECRET doit faire au moins 32 caractères");
     throw new HttpError(500, "Passerelle mal configurée");
   }
 }
@@ -156,17 +143,6 @@ function lireCorps(event, max = 4096) {
   } catch {
     throw new HttpError(400, "JSON invalide");
   }
-}
-
-const RE_ID = /^[a-z0-9-]{1,40}$/;
-function validerIdentifiant(v) {
-  if (typeof v !== "string" || !RE_ID.test(v)) throw new HttpError(400, "Membre invalide");
-  return v;
-}
-function validerPin(v) {
-  if (typeof v !== "string" || !new RegExp(`^\\d{${PIN_MIN},${PIN_MAX}}$`).test(v))
-    throw new HttpError(400, `Le PIN doit contenir ${PIN_MIN} à ${PIN_MAX} chiffres`);
-  return v;
 }
 
 // ---------- Airtable ----------
@@ -209,52 +185,6 @@ const texteChamp = (v) => (Array.isArray(v) ? String(v[0] ?? "") : v == null ? "
 function profilPublic(rec) {
   const f = rec.fields;
   return { id: f[F.identifiant], prenom: texteChamp(f[F.prenom]), admin: !!f[F.admin] };
-}
-
-async function accesParIdentifiant(id) {
-  const [rec] = await chercher(TABLE_ACCES, `{${F.identifiant}}=${chaineFormule(id)}`);
-  return rec || null;
-}
-
-// ---------- /membres ----------
-// Seulement les prénoms des comptes actifs qui ont un PIN (pour l'écran de connexion).
-async function listerMembres() {
-  const recs = await chercher(TABLE_ACCES, `AND({${F.actif}}, {${F.hashPin}}!="")`, 50);
-  return recs.map((r) => ({ id: r.fields[F.identifiant], prenom: texteChamp(r.fields[F.prenom]) }));
-}
-
-// ---------- PIN (scrypt + poivre) ----------
-const SCRYPT = { N: 16384, r: 8, p: 1, len: 32 };
-
-function scryptAsync(secret, sel, p) {
-  return new Promise((ok, ko) =>
-    crypto.scrypt(secret, sel, p.len, { N: p.N, r: p.r, p: p.p, maxmem: 64 * 1024 * 1024 }, (e, k) =>
-      e ? ko(e) : ok(k)
-    )
-  );
-}
-
-function poivrer(pin) {
-  return crypto.createHmac("sha256", env("PIN_PEPPER")).update(pin).digest();
-}
-
-async function hacherPin(pin) {
-  const sel = crypto.randomBytes(16);
-  const k = await scryptAsync(poivrer(pin), sel, SCRYPT);
-  return `scrypt$${SCRYPT.N}$${SCRYPT.r}$${SCRYPT.p}$${sel.toString("base64")}$${k.toString("base64")}`;
-}
-
-async function verifierPin(pin, stocke) {
-  const parts = String(stocke || "").split("$");
-  if (parts.length !== 6 || parts[0] !== "scrypt") {
-    await hacherPin(pin); // temps constant approximatif
-    return false;
-  }
-  const p = { N: +parts[1], r: +parts[2], p: +parts[3], len: 32 };
-  const attendu = Buffer.from(parts[5], "base64");
-  p.len = attendu.length;
-  const k = await scryptAsync(poivrer(pin), Buffer.from(parts[4], "base64"), p);
-  return k.length === attendu.length && crypto.timingSafeEqual(k, attendu);
 }
 
 // ---------- Compteurs (limitation d'essais, quotas) ----------
@@ -338,40 +268,6 @@ async function deconnexion(session, corps) {
     await modifier(TABLE_ACCES, session.acces.id, { [F.version]: Number(session.acces.fields[F.version] || 0) + 1 });
   }
   return { ok: true };
-}
-
-// ---------- Connexion PIN ----------
-async function connexionPin(corps, ip) {
-  const id = validerIdentifiant(corps.membre);
-  const pin = validerPin(corps.pin);
-  const ctxIp = await verifierIp(ip);
-
-  const rec = await accesParIdentifiant(id);
-  if (!rec || !rec.fields[F.actif] || !rec.fields[F.hashPin]) {
-    await hacherPin(pin); // même durée de réponse qu'un vrai essai
-    await echecIp(ctxIp);
-    throw new HttpError(401, "Profil ou PIN incorrect");
-  }
-  const bloque = Date.parse(rec.fields[F.bloque] || 0);
-  if (bloque && bloque > Date.now()) {
-    const minutes = Math.ceil((bloque - Date.now()) / 60000);
-    throw new HttpError(429, `Trop d'essais. Réessaie dans ${minutes} min.`, { reessayerDansMinutes: minutes });
-  }
-
-  if (!(await verifierPin(pin, rec.fields[F.hashPin]))) {
-    const echecs = Number(rec.fields[F.echecs] || 0) + 1;
-    const maj = { [F.echecs]: echecs };
-    if (echecs >= ECHECS_MAX_COMPTE) {
-      maj[F.echecs] = 0;
-      maj[F.bloque] = new Date(Date.now() + BLOCAGE_MINUTES * 60000).toISOString();
-    }
-    await modifier(TABLE_ACCES, rec.id, maj);
-    await echecIp(ctxIp);
-    throw new HttpError(401, "Profil ou PIN incorrect");
-  }
-
-  if (rec.fields[F.echecs]) await modifier(TABLE_ACCES, rec.id, { [F.echecs]: 0 });
-  return creerSession(rec);
 }
 
 // ---------- Connexion Google ----------
@@ -458,26 +354,6 @@ async function connexionGoogle(corps, ip) {
     throw new HttpError(403, "Ce compte Google n'est pas autorisé");
   }
   return creerSession(rec);
-}
-
-// ---------- Définir / changer un PIN ----------
-// Un membre change son propre PIN ; un admin peut définir le PIN d'un autre membre.
-async function definirPin(session, corps) {
-  const pin = validerPin(corps.pin);
-  if (/^(\d)\1+$/.test(pin) || "0123456789012".includes(pin) || "9876543210987".includes(pin))
-    throw new HttpError(400, "PIN trop simple (évite 111111 ou 123456)");
-  let cible = session.acces;
-  if (corps.membre !== undefined && corps.membre !== cible.fields[F.identifiant]) {
-    if (!session.acces.fields[F.admin]) throw new HttpError(403, "Réservé à l'administrateur");
-    cible = await accesParIdentifiant(validerIdentifiant(corps.membre));
-    if (!cible) throw new HttpError(404, "Membre inconnu");
-  }
-  await modifier(TABLE_ACCES, cible.id, {
-    [F.hashPin]: await hacherPin(pin),
-    [F.echecs]: 0,
-    [F.bloque]: null,
-  });
-  return { ok: true, membre: profilPublic(cible) };
 }
 
 // ---------- Recommandation ----------
@@ -1039,4 +915,4 @@ async function importer(session, corps) {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { hacherPin, verifierPin, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
+export const _interne = { signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
