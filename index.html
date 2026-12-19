@@ -35,7 +35,11 @@
     <section class="panneau">
       <p id="bonjour"></p>
       <label for="demande">Que veux-tu regarder ?</label>
-      <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
+      <div class="zone-demande">
+        <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
+        <button type="button" id="btn-micro" class="micro" title="Dicter ma demande" aria-label="Dicter ma demande" aria-pressed="false" hidden>🎤</button>
+      </div>
+      <div id="msg-micro" class="message" role="status"></div>
 
       <button id="chercher">✨ Trouve-moi un film</button>
       <div id="chargement" hidden>Je cherche dans la vidéothèque…</div>
