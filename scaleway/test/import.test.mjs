@@ -21,6 +21,10 @@ const TMDB = {
   126889: { id: 126889, title: "Alien: Covenant", original_title: "Alien: Covenant", release_date: "2017-05-09", vote_count: 9000 },
   949: { id: 949, title: "Heat", original_title: "Heat", release_date: "1995-12-15", vote_count: 7000, poster_path: "/heat.jpg" },
   99999: { id: 99999, title: "Heat", original_title: "Heat", release_date: "1986-03-14", vote_count: 200 },
+  1640: { id: 1640, title: "Collision", original_title: "Crash", release_date: "2004-09-10", vote_count: 4000 },
+  884: { id: 884, title: "Crash", original_title: "Crash", release_date: "1996-07-11", vote_count: 1500 },
+  550001: { id: 550001, title: "Crash", original_title: "Crash", release_date: "2020-01-01", vote_count: 3000 },
+  9989: { id: 9989, title: "Amour & Amnésie", original_title: "50 First Dates", release_date: "2004-02-13", vote_count: 6000 },
   157336: { id: 157336, title: "Interstellar", original_title: "Interstellar", release_date: "2014-11-05", vote_count: 30000 },
 };
 const DETAILS = {
@@ -62,6 +66,9 @@ globalThis.fetch = async (input, opts = {}) => {
   }
   if (url.hostname === "api.themoviedb.org") {
     assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
+    if (url.pathname === "/3/search/person")
+      return rep(200, { results: url.searchParams.get("query") === "David Cronenberg" ? [{ id: 224, name: "David Cronenberg" }] : [] });
+    if (url.pathname === "/3/person/224/movie_credits") return rep(200, { cast: [], crew: [TMDB[884], { id: 7, title: "La Mouche", original_title: "The Fly", release_date: "1986-08-15" }] });
     if (url.pathname === "/3/search/movie") return rep(200, { results: rechercheTmdb(url.searchParams.get("query"), url.searchParams.get("year")) });
     const id = url.pathname.split("/").pop();
     return DETAILS[id] ? rep(200, DETAILS[id]) : rep(404, {});
@@ -230,6 +237,24 @@ test("import : données refusées et erreurs isolées", async () => {
   // un ID TMDb inexistant n'empêche pas le reste du lot
   const r = await appel("importer", { elements: [{ tmdbId: 1, support: "DVD" }, { tmdbId: 949, support: "DVD" }] });
   assert.deepEqual(lire(r).resultats.map((x) => x.statut), ["erreur", "film_et_exemplaire"]);
+});
+
+test("analyse : les noms lus sur le boîtier et le titre original départagent les homonymes", async () => {
+  reponseVision = {
+    objets: [
+      { titre_lu: "Crash", titre_probable: "Crash", titre_original: null, personnes: ["David Cronenberg"], annee: null, type: "film", support: "DVD", coffret: null, edition: null, steelbook: false, confiance: "haute" },
+      { titre_lu: "Crash", titre_probable: "Crash", titre_original: null, personnes: [], annee: null, type: "film", support: "DVD", coffret: null, edition: null, steelbook: false, confiance: "haute" },
+      { titre_lu: "AMOUR & AMNÉSIE", titre_probable: "Amour et amnésie", titre_original: "50 First Dates", personnes: [], annee: null, type: "film", support: "DVD", coffret: "Spécial hits comédies", edition: "Version longue", steelbook: false, confiance: "haute" },
+    ],
+  };
+  const [cronenberg, sansIndice, amour] = lire(await appel("analyser-photo", { image: IMAGE })).elements;
+  assert.equal(cronenberg.choix, 884);
+  assert.equal(cronenberg.candidats[0].personneConfirmee, true);
+  assert.equal(cronenberg.statut, "sur");
+  assert.equal(sansIndice.statut, "a_verifier");
+  assert.equal(amour.choix, 9989);
+  assert.equal(amour.edition, "Version longue");
+  assert.equal(amour.coffret, "Spécial hits comédies");
 });
 
 test("similarité de titres tolérante aux accents et à la ponctuation", () => {

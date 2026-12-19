@@ -14,7 +14,9 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 
 - Les deux routes sont **réservées à un compte Admin** de la table ACCES (vérifié côté serveur à partir de la session).
 - La photo est réduite à 2048 px dans le navigateur, envoyée à OpenAI (`store: false`), puis oubliée : elle n'est stockée nulle part.
-- Pour chaque titre lu, le serveur cherche 3 candidats TMDb (titre + année, puis sans année) et indique si l'ID TMDb est déjà dans FILMS, avec les supports des exemplaires existants.
+- Pour chaque titre lu, le serveur cherche 3 candidats TMDb (titre + année, puis sans année, et titre original s'il est écrit sur le boîtier) et indique si l'ID TMDb est déjà dans FILMS, avec les supports des exemplaires existants.
+- Les noms lus sur le boîtier (« de David Cronenberg », « Leslie Howard, Bette Davis ») sont cherchés dans TMDb : un candidat de leur filmographie est remonté et marqué « Confirmé par le casting ». C'est ce qui départage les homonymes et les remakes (Crash, L'Emprise, Dracula…).
+- La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, boîtiers coupés au bord ignorés, mentions « Version longue », « Édition spéciale » reprises dans Édition.
 - À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
 - Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
 - Séries : signalées mais pas importées pour l'instant (FILMS n'a pas de type de contenu).

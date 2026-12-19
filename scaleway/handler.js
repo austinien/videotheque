@@ -596,14 +596,17 @@ const SCHEMA_PHOTO = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["titre_lu", "titre_probable", "annee", "type", "support", "coffret", "steelbook", "confiance"],
+        required: ["titre_lu", "titre_probable", "titre_original", "annee", "personnes", "type", "support", "coffret", "edition", "steelbook", "confiance"],
         properties: {
           titre_lu: { type: "string" },
           titre_probable: { type: "string" },
+          titre_original: { type: ["string", "null"] },
+          personnes: { type: "array", items: { type: "string" } },
           annee: { type: ["integer", "null"] },
           type: { type: "string", enum: ["film", "serie", "coffret", "inconnu"] },
           support: { type: "string", enum: [...SUPPORTS, "inconnu"] },
           coffret: { type: ["string", "null"] },
+          edition: { type: ["string", "null"] },
           steelbook: { type: "boolean" },
           confiance: { type: "string", enum: ["haute", "moyenne", "basse"] },
         },
@@ -613,16 +616,22 @@ const SCHEMA_PHOTO = {
 };
 
 const CONSIGNE_PHOTO = `Tu reçois la photo d'une partie d'une collection de films physiques (DVD, Blu-ray, UHD), vus de face ou par la tranche.
+Les boîtiers peuvent être debout, couchés en pile, ou à l'envers : lis le texte dans tous les sens.
 Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de haut en bas.
-- titre_lu : le texte tel qu'il est écrit sur le boîtier.
+- titre_lu : le texte du titre tel qu'il est écrit sur le boîtier.
 - titre_probable : le titre du film tel qu'on le chercherait sur TMDb, en français si le boîtier est français. Corrige les fautes de lecture évidentes, n'invente rien.
+- titre_original : seulement s'il est écrit sur le boîtier en plus du titre français (ex. « Amour & Amnésie » + « 50 First Dates »), sinon null.
+- personnes : les noms d'acteurs ou de réalisateurs écrits sur le boîtier (ex. « de David Cronenberg », « Leslie Howard, Bette Davis »), sinon [] ; ils servent à distinguer les homonymes et les remakes.
 - annee : seulement si elle est écrite ou si tu es certain du film (sinon null). Attention aux remakes et homonymes.
-- type : film ; serie pour une saison ou une intégrale de série TV ; coffret si le boîtier contient plusieurs films que tu ne peux pas nommer un par un.
-  Si un coffret indique clairement les films qu'il contient, liste chaque film séparément avec le nom du coffret dans "coffret".
-- support : "UHD Blu-ray" (bandeau noir, logo 4K Ultra HD), "Blu-ray 3D" (logo 3D), "Blu-ray" (bandeau ou boîtier bleu, logo Blu-ray Disc), "DVD" (logo DVD, boîtier souvent noir ou transparent, plus haut). "inconnu" si tu hésites.
+- type : film ; serie pour une série TV ou un dessin animé à épisodes (même en film d'animation) ; coffret si le boîtier contient plusieurs films que tu ne peux pas nommer un par un.
+  Une série en plusieurs volumes (« 01 » à « 08 », « vol. 5 à 8 », plusieurs coffrets « saison ») ne compte qu'une fois, volumes indiqués dans edition.
+  Si un boîtier ou un coffret liste clairement plusieurs films (compilation « Volume 7 » avec 4 titres, coffret « 3 DVD », « 4 DVD »), liste chaque film séparément avec le nom du coffret dans coffret.
+- support : "UHD Blu-ray" (bandeau noir, logo 4K Ultra HD), "Blu-ray 3D" (logo 3D), "Blu-ray" (bandeau ou boîtier bleu, logo Blu-ray Disc), "DVD" (logo DVD Video). "inconnu" si tu hésites.
+- edition : mentions comme « Version longue », « Édition spéciale », « Version non censurée », « 2 DVD », volumes d'une série ; sinon null.
 - steelbook : true seulement pour un boîtier métallique.
 - confiance : haute si le titre est net et sans ambiguïté, basse si tu devines.
-N'inclus pas les boîtiers illisibles. Ne compte qu'une fois un même boîtier.`;
+Ignore : les boîtiers coupés au bord de la photo ou à moitié cachés dont tu ne lis pas tout le titre, les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
+Plusieurs disques d'un même film (« DVD 1 », « DVD 2 complément », bonus) ne comptent qu'une fois, avec « 2 DVD » dans edition. Ne compte qu'une fois un même boîtier.`;
 
 // ----- TMDb -----
 async function tmdb(chemin, params = {}) {
@@ -679,16 +688,44 @@ function scorer(film, titre, annee) {
   return { s, sim };
 }
 
-async function candidatsTmdb(titre, annee) {
-  const chercherFilms = (p) => tmdb("search/movie", { query: titre, language: "fr-FR", include_adult: "false", ...p });
-  let res = annee ? await chercherFilms({ year: annee }) : null;
-  if (!res || !res.results || !res.results.length) res = await chercherFilms({});
-  const liste = ((res && res.results) || [])
-    .slice(0, 10)
-    .map((f) => ({ f, ...scorer(f, titre, annee) }))
+// Personnes lues sur le boîtier → films de leur filmographie dont le titre ressemble (départage homonymes / remakes).
+async function filmsDesPersonnes(personnes, titres) {
+  const out = new Map();
+  for (const nom of personnes.slice(0, 2)) {
+    const res = await tmdb("search/person", { query: nom, language: "fr-FR", include_adult: "false" });
+    const p = res && res.results && res.results[0];
+    if (!p || similarite(nom, p.name) < 0.7) continue;
+    const credits = await tmdb(`person/${p.id}/movie_credits`, { language: "fr-FR" });
+    for (const f of [...((credits && credits.cast) || []), ...((credits && credits.crew) || [])]) {
+      if (out.has(f.id)) continue;
+      const sim = Math.max(...titres.map((t) => Math.max(similarite(t, f.title), similarite(t, f.original_title))));
+      if (sim >= 0.7) out.set(f.id, f);
+    }
+  }
+  return out;
+}
+
+async function candidatsTmdb(titre, annee, { titreOriginal = null, personnes = [] } = {}) {
+  const titres = [titre, titreOriginal].filter(Boolean);
+  const chercherFilms = (q, p) => tmdb("search/movie", { query: q, language: "fr-FR", include_adult: "false", ...p });
+  const trouves = new Map();
+  for (const q of titres) {
+    let res = annee ? await chercherFilms(q, { year: annee }) : null;
+    if (!res || !res.results || !res.results.length) res = await chercherFilms(q, {});
+    for (const f of ((res && res.results) || []).slice(0, 10)) if (!trouves.has(f.id)) trouves.set(f.id, f);
+  }
+  const parPersonne = personnes.length ? await filmsDesPersonnes(personnes, titres) : new Map();
+  for (const [id, f] of parPersonne) if (!trouves.has(id)) trouves.set(id, f);
+
+  const liste = [...trouves.values()]
+    .map((f) => {
+      const sc = titres.map((t) => scorer(f, t, annee)).sort((x, y) => y.s - x.s)[0];
+      const personne = parPersonne.has(f.id);
+      return { f, s: sc.s + (personne ? 0.3 : 0), sim: sc.sim, personne };
+    })
     .sort((x, y) => y.s - x.s)
     .slice(0, 3);
-  return liste.map(({ f, s, sim }) => ({
+  return liste.map(({ f, s, sim, personne }) => ({
     tmdbId: f.id,
     titre: f.title,
     titreOriginal: f.original_title,
@@ -696,6 +733,7 @@ async function candidatsTmdb(titre, annee) {
     affiche: afficheUrl(f.poster_path),
     score: Math.round(s * 100) / 100,
     similarite: Math.round(sim * 100) / 100,
+    personneConfirmee: personne,
   }));
 }
 
@@ -800,13 +838,16 @@ async function analyserPhoto(session, corps) {
       anneeLue: annee,
       type: o.type,
       support: SUPPORTS.includes(o.support) ? o.support : null,
+      titreOriginal: o.titre_original ? String(o.titre_original).slice(0, 200) : null,
+      personnes: (Array.isArray(o.personnes) ? o.personnes : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 4).map((x) => x.slice(0, 80)),
       coffret: o.coffret ? String(o.coffret).slice(0, 200) : null,
+      edition: o.edition ? String(o.edition).slice(0, 200) : null,
       steelbook: o.steelbook === true,
       confianceLecture: o.confiance,
       candidats: [],
     };
     if (o.type !== "film" || !titre) return base;
-    base.candidats = await candidatsTmdb(titre, annee);
+    base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes });
     return base;
   });
 
@@ -822,7 +863,7 @@ async function analyserPhoto(session, corps) {
       e.type === "serie" ? "serie"
       : e.type !== "film" ? "a_identifier"
       : !meilleur ? "introuvable"
-      : meilleur.similarite >= 0.8 && ecart >= 0.15 && e.confianceLecture !== "basse" && e.support ? "sur"
+      : (meilleur.similarite >= 0.8 || meilleur.personneConfirmee) && ecart >= 0.15 && e.confianceLecture !== "basse" && e.support ? "sur"
       : "a_verifier";
     e.choix = meilleur ? meilleur.tmdbId : null;
     if (meilleur && e.support && meilleur.dejaDansLaBase && meilleur.dejaDansLaBase.supports.includes(e.support))

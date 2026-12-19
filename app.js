@@ -221,10 +221,11 @@ function dessinerCartes() {
       const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
       badges.push(el("span", { class: "badge " + (doublon ? "alerte" : ""), textContent: "Déjà dans la base (" + sup + ")" }));
     } else if (c) badges.push(el("span", { class: "badge ok", textContent: "Nouveau film" }));
+    if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
     if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
 
     const corps = el("div", { class: "corps" },
-      el("div", { class: "lu", textContent: "Lu : « " + e.titreLu + " »" + (e.coffret ? " · coffret " + e.coffret : "") }),
+      el("div", { class: "lu", textContent: "Lu : « " + e.titreLu + " »" + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
       el("div", {}, ...badges));
 
     if (e.candidats.length) {
@@ -298,7 +299,7 @@ $("btn-importer").addEventListener("click", async () => {
         corps: {
           elements: lot.map((l) => ({
             tmdbId: l.choix, support: l.support, steelbook: l.steelbook,
-            coffret: l.element.coffret || undefined, emplacement: emplacement || undefined,
+            coffret: l.element.coffret || undefined, edition: l.element.edition || undefined, emplacement: emplacement || undefined,
             doublon: l.confirmerDoublon === true,
           })),
         },
