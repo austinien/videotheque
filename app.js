@@ -226,7 +226,7 @@ function dessinerCartes() {
     if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
 
     const corps = el("div", { class: "corps" },
-      el("div", { class: "lu", textContent: "Lu : « " + e.titreLu + " »" + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
+      el("div", { class: "lu", textContent: (ligne.photo ? "Photo " + ligne.photo + " · " : "") + "Lu : « " + e.titreLu + " »" + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
       el("div", {}, ...badges));
 
     if (e.candidats.length) {
@@ -260,32 +260,54 @@ function dessinerCartes() {
 }
 
 let compteurLignes = 0;
+const PHOTOS_MAX = 10; // par sélection ; le serveur garde son quota journalier
+let numeroPhoto = 0;
+
+function ajouterResultat(r, photo) {
+  // Support non lu : on propose le support le plus fréquent de la photo, signalé « supposé ».
+  const freq = {};
+  r.elements.forEach((e) => { if (e.support) freq[e.support] = (freq[e.support] || 0) + 1; });
+  const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
+  for (const e of r.elements) {
+    const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, importer: false };
+    ligne.importer = e.type === "film" && !!e.choix && !e.doublonProbable;
+    lignesImport.push(ligne);
+    // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
+    if (dejaDansLaListe(ligne)) ligne.importer = false;
+  }
+}
+
 $("photo").addEventListener("change", async () => {
-  const fichier = $("photo").files[0];
-  if (!fichier) return;
+  const fichiers = [...$("photo").files].slice(0, PHOTOS_MAX);
+  const ignores = $("photo").files.length - fichiers.length;
+  if (!fichiers.length) return;
   $("photo").disabled = true;
-  message("msg-import", "Lecture de la photo… (20 à 60 secondes)");
+  $("btn-importer").disabled = true;
+  let lus = 0, boitiers = 0, entree = 0, sortie = 0, erreur = "";
   try {
-    const image = await preparerPhoto(fichier);
-    const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
-    // Support non lu : on propose le support le plus fréquent de la photo, signalé « supposé ».
-    const freq = {};
-    r.elements.forEach((e) => { if (e.support) freq[e.support] = (freq[e.support] || 0) + 1; });
-    const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
-    for (const e of r.elements) {
-      const ligne = { n: ++compteurLignes, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, importer: false };
-      ligne.importer = e.type === "film" && !!e.choix && !e.doublonProbable;
-      lignesImport.push(ligne);
-      if (dejaDansLaListe(ligne)) ligne.importer = false;
+    for (const [i, fichier] of fichiers.entries()) {
+      message("msg-import", "Lecture de la photo " + (i + 1) + " sur " + fichiers.length + "… (20 à 60 secondes chacune)");
+      try {
+        const image = await preparerPhoto(fichier);
+        const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
+        ajouterResultat(r, ++numeroPhoto);
+        lus++;
+        boitiers += r.elements.length;
+        if (r.usage) { entree += r.usage.entree; sortie += r.usage.sortie; }
+        dessinerCartes();
+      } catch (e) {
+        erreur = "Photo " + (i + 1) + " : " + e.message;
+        if (/quota|crédit|Connexion|Session|administrateur/i.test(e.message)) break; // inutile d'insister
+      }
     }
-    const u = r.usage ? " · " + r.usage.entree + " + " + r.usage.sortie + " jetons (" + r.modele + ")" : "";
-    message("msg-import", r.elements.length + " boîtier(s) lu(s). Vérifie les cartes orange, puis importe." + u, true);
-    dessinerCartes();
-  } catch (e) {
-    message("msg-import", e.message);
   } finally {
+    const bilan = lus + " photo(s) lue(s), " + boitiers + " boîtier(s)" + (entree ? " · " + entree + " + " + sortie + " jetons" : "") + ".";
+    const reste = ignores > 0 ? " " + ignores + " photo(s) non traitée(s) : 10 maximum à la fois." : "";
+    message("msg-import", erreur ? bilan + " " + erreur + reste : bilan + " Vérifie les cartes orange, puis importe." + reste, !erreur && !reste);
     $("photo").disabled = false;
+    $("btn-importer").disabled = false;
     $("photo").value = "";
+    dessinerCartes();
   }
 });
 
@@ -328,7 +350,7 @@ $("btn-importer").addEventListener("click", async () => {
   }
 });
 
-$("btn-vider").addEventListener("click", () => { lignesImport = []; dessinerCartes(); message("msg-import", ""); });
+$("btn-vider").addEventListener("click", () => { lignesImport = []; numeroPhoto = 0; dessinerCartes(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
 (async () => {
