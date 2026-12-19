@@ -24,6 +24,21 @@
     .message.ok { color: #9f9; }
     #bonjour { text-align: center; color: #aaa; }
     [hidden] { display: none !important; }
+    .carte { display: flex; gap: 12px; background: #1b1b1b; border: 1px solid #333; border-radius: 12px; padding: 12px; margin-top: 12px; }
+    .carte.a_verifier, .carte.introuvable, .carte.a_identifier { border-color: #c80; }
+    .carte.serie, .carte.ignore { opacity: .55; }
+    .carte.importe { border-color: #364; }
+    .carte .sans-affiche { width: 70px; height: 105px; border-radius: 6px; background: #2a2a2a; flex: none; }
+    .carte img { width: 70px; height: 105px; object-fit: cover; border-radius: 6px; background: #333; flex: none; }
+    .carte .corps { flex: 1; min-width: 0; }
+    .carte .lu { color: #999; font-size: 13px; }
+    .carte select, .carte input[type=text] { padding: 8px; font-size: 14px; margin-top: 6px; }
+    .carte label { display: inline; margin: 0; font-weight: 400; font-size: 14px; }
+    .carte input[type=checkbox] { width: auto; }
+    .badge { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #333; margin: 4px 4px 0 0; }
+    .badge.alerte { background: #642; color: #fc9; }
+    .badge.ok { background: #243; color: #9f9; }
+    .ligne { display: flex; gap: 12px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
   </style>
 </head>
 <body>
@@ -70,6 +85,18 @@
       <button id="btn-admin-pin" class="secondaire">Enregistrer ce PIN</button>
     </div>
     <div id="msg-compte" class="message" role="status"></div>
+
+    <div id="bloc-import" hidden>
+      <h2>Ajouter des films depuis une photo</h2>
+      <label for="photo">Photo d'étagère, de tranches ou de jaquette</label>
+      <input id="photo" type="file" accept="image/*">
+      <label for="emplacement">Emplacement (facultatif, pour tout le lot)</label>
+      <input id="emplacement" maxlength="100" placeholder="Ex. Salon, étagère 2">
+      <div id="msg-import" class="message" role="status"></div>
+      <div id="cartes"></div>
+      <button id="btn-importer" hidden>Importer la sélection</button>
+      <button id="btn-vider" class="secondaire" hidden>Vider la liste</button>
+    </div>
 
     <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
     <button id="btn-deconnexion-partout" class="secondaire">Déconnecter tous mes appareils</button>

@@ -1,0 +1,239 @@
+// Tests de l'import par photos : OpenAI, TMDb et Airtable sont simulés (fetch remplacé).
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+
+const ORIGIN = "https://austinien.github.io";
+Object.assign(process.env, {
+  ALLOWED_ORIGIN: ORIGIN,
+  AIRTABLE_BASE_ID: "appTEST",
+  AIRTABLE_TOKEN: "patTEST",
+  SESSION_SECRET: "s".repeat(40),
+  PIN_PEPPER: "p".repeat(40),
+  OPENAI_API_KEY: "sk-test-secret",
+  TMDB_TOKEN: "tmdb-test-secret",
+  PHOTOS_QUOTA_JOUR: "3",
+});
+const { handle, _interne } = await import("../handler.js");
+
+// ---------- Faux TMDb ----------
+const TMDB = {
+  348: { id: 348, title: "Alien, le huitième passager", original_title: "Alien", release_date: "1979-05-25", vote_count: 15000 },
+  126889: { id: 126889, title: "Alien: Covenant", original_title: "Alien: Covenant", release_date: "2017-05-09", vote_count: 9000 },
+  949: { id: 949, title: "Heat", original_title: "Heat", release_date: "1995-12-15", vote_count: 7000, poster_path: "/heat.jpg" },
+  99999: { id: 99999, title: "Heat", original_title: "Heat", release_date: "1986-03-14", vote_count: 200 },
+  157336: { id: 157336, title: "Interstellar", original_title: "Interstellar", release_date: "2014-11-05", vote_count: 30000 },
+};
+const DETAILS = {
+  949: {
+    ...TMDB[949], overview: "Un braqueur et un flic.", runtime: 170, vote_average: 7.94,
+    genres: [{ name: "Action" }, { name: "Crime" }],
+    credits: { crew: [{ job: "Director", name: "Michael Mann" }, { job: "Writer", name: "X" }], cast: ["Al Pacino", "Robert De Niro", "Val Kilmer", "Jon Voight", "Tom Sizemore", "Ashley Judd"].map((name) => ({ name })) },
+  },
+};
+function rechercheTmdb(q, annee) {
+  const n = q.toLowerCase();
+  return Object.values(TMDB).filter((f) => (f.title + " " + f.original_title).toLowerCase().includes(n) && (!annee || f.release_date.startsWith(String(annee))));
+}
+
+// ---------- Faux Airtable ----------
+let tables, appelsOpenAI, reponseVision, reponseTags;
+function evaluer(formule, id, f) {
+  const lit = (s) => JSON.parse(s);
+  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=\{|RECORD_ID)/) : [formule];
+  return conds.some((c) => {
+    let m;
+    if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "") === lit(m[2]);
+    if ((m = /^\{([^}]+)\}=(\d+)$/.exec(c))) return Number(f[m[1]]) === Number(m[2]);
+    if ((m = /^RECORD_ID\(\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return id === lit(m[1]);
+    throw new Error("Formule non simulée : " + c);
+  });
+}
+let n = 0;
+const nouvelId = () => "rec" + String(++n).padStart(14, "0");
+globalThis.fetch = async (input, opts = {}) => {
+  const url = new URL(String(input));
+  const rep = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  if (url.hostname === "api.openai.com") {
+    assert.equal(opts.headers.Authorization, "Bearer sk-test-secret");
+    const corps = JSON.parse(opts.body);
+    appelsOpenAI.push(corps);
+    const res = corps.text.format.name === "boitiers" ? reponseVision : reponseTags;
+    return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(res) }] }], usage: { input_tokens: 1500, output_tokens: 300 } });
+  }
+  if (url.hostname === "api.themoviedb.org") {
+    assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
+    if (url.pathname === "/3/search/movie") return rep(200, { results: rechercheTmdb(url.searchParams.get("query"), url.searchParams.get("year")) });
+    const id = url.pathname.split("/").pop();
+    return DETAILS[id] ? rep(200, DETAILS[id]) : rep(404, {});
+  }
+  assert.equal(url.hostname, "api.airtable.com");
+  const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
+  const t = tables[table];
+  const meth = opts.method || "GET";
+  if (meth === "GET" && id) return t[id] ? rep(200, { id, fields: t[id] }) : rep(404, {});
+  if (meth === "GET") {
+    const formule = url.searchParams.get("filterByFormula");
+    const max = Number(url.searchParams.get("maxRecords") || 1000);
+    const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
+    return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, fields: structuredClone(fields) })) });
+  }
+  const { fields } = JSON.parse(opts.body);
+  if (meth === "PATCH") { Object.assign(t[id], fields); return rep(200, { id, fields: t[id] }); }
+  if (meth === "POST") {
+    const nid = nouvelId();
+    t[nid] = { ...fields };
+    // lien réciproque FILMS.EXEMPLAIRES comme le ferait Airtable
+    if (table === "EXEMPLAIRES") for (const fid of fields.Film || []) (tables.FILMS[fid].EXEMPLAIRES ||= []).push(nid);
+    return rep(200, { id: nid, fields: t[nid] });
+  }
+  throw new Error("méthode " + meth);
+};
+
+let TOM, JULIEN, ALIEN, EX_ALIEN;
+beforeEach(async () => {
+  appelsOpenAI = [];
+  TOM = nouvelId(); JULIEN = nouvelId(); ALIEN = nouvelId(); EX_ALIEN = nouvelId();
+  tables = {
+    ACCES: {
+      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true },
+      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true },
+    },
+    COMPTEURS: {},
+    FILMS: { [ALIEN]: { Titre: "alien", "ID TMDb": 348, EXEMPLAIRES: [EX_ALIEN] } },
+    EXEMPLAIRES: { [EX_ALIEN]: { Exemplaire: "alien — DVD", Film: [ALIEN], Support: "DVD" } },
+  };
+  reponseVision = {
+    objets: [
+      { titre_lu: "ALIEN", titre_probable: "Alien", annee: 1979, type: "film", support: "DVD", coffret: null, steelbook: false, confiance: "haute" },
+      { titre_lu: "HEAT", titre_probable: "Heat", annee: null, type: "film", support: "Blu-ray", coffret: null, steelbook: false, confiance: "haute" },
+      { titre_lu: "INTERSTELAR", titre_probable: "Interstellar", annee: 2014, type: "film", support: "UHD Blu-ray", coffret: null, steelbook: true, confiance: "haute" },
+      { titre_lu: "Il était une fois les Amériques", titre_probable: "Il était une fois les Amériques", annee: null, type: "serie", support: "DVD", coffret: null, steelbook: false, confiance: "moyenne" },
+    ],
+  };
+  reponseTags = { tags: ["Tendu", "Inspirant", "Intense", "Tendu"], resume: "Un duel entre un flic et un braqueur." };
+});
+
+const jetonPour = (rec) => _interne.signer({ r: rec, v: 0, iat: 0, exp: Math.floor(Date.now() / 1000) + 3600 });
+const appel = (route, corps, rec = TOM) =>
+  handle({ httpMethod: "POST", path: "/" + route, headers: { Origin: ORIGIN, Authorization: "Bearer " + jetonPour(rec) }, body: JSON.stringify(corps) });
+const lire = (r) => JSON.parse(r.body);
+const IMAGE = "data:image/jpeg;base64," + Buffer.from("faux jpeg").toString("base64");
+const nbFilms = () => Object.keys(tables.FILMS).length;
+const nbEx = () => Object.keys(tables.EXEMPLAIRES).length;
+
+test("réservé à l'administrateur et aux sessions valides", async () => {
+  assert.equal((await appel("analyser-photo", { image: IMAGE }, JULIEN)).statusCode, 403);
+  assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "DVD" }] }, JULIEN)).statusCode, 403);
+  const sans = await handle({ httpMethod: "POST", path: "/analyser-photo", headers: { Origin: ORIGIN }, body: JSON.stringify({ image: IMAGE }) });
+  assert.equal(sans.statusCode, 401);
+  assert.equal(appelsOpenAI.length, 0);
+});
+
+test("analyse : candidats TMDb, existant signalé, série mise de côté, rien d'écrit", async () => {
+  const r = await appel("analyser-photo", { image: IMAGE });
+  assert.equal(r.statusCode, 200, r.body);
+  assert.ok(!r.body.includes("sk-test-secret") && !r.body.includes("tmdb-test-secret"));
+  const { elements, usage, modele } = lire(r);
+  assert.equal(modele, "gpt-6.1-terra");
+  assert.deepEqual(usage, { entree: 1500, sortie: 300 });
+  const [alien, heat, inter, serie] = elements;
+
+  assert.equal(alien.choix, 348);
+  assert.deepEqual(alien.candidats[0].dejaDansLaBase, { filmId: ALIEN, supports: ["DVD"], exemplaires: 1 });
+  assert.equal(alien.doublonProbable, true);
+
+  // sans année, deux « Heat » : le plus connu d'abord, mais à vérifier
+  assert.equal(heat.choix, 949);
+  assert.equal(heat.candidats.length, 2);
+  assert.equal(heat.statut, "a_verifier");
+  assert.equal(heat.candidats[0].affiche, "https://image.tmdb.org/t/p/w185/heat.jpg");
+  assert.equal(heat.candidats[0].dejaDansLaBase, null);
+
+  assert.equal(inter.statut, "sur");
+  assert.equal(inter.steelbook, true);
+  assert.equal(inter.support, "UHD Blu-ray");
+
+  assert.equal(serie.statut, "serie");
+  assert.deepEqual(serie.candidats, []);
+
+  // l'image est bien envoyée à OpenAI, avec le schéma JSON strict
+  const [vision] = appelsOpenAI;
+  assert.equal(vision.input[0].content[1].image_url, IMAGE);
+  assert.equal(vision.text.format.strict, true);
+  assert.equal(vision.store, false);
+  // aucune écriture FILMS / EXEMPLAIRES
+  assert.equal(nbFilms(), 1);
+  assert.equal(nbEx(), 1);
+});
+
+test("analyse : image invalide, trop lourde, quota de photos", async () => {
+  assert.equal((await appel("analyser-photo", { image: "https://exemple.com/a.jpg" })).statusCode, 400);
+  assert.equal((await appel("analyser-photo", { image: "data:image/gif;base64,AAAA" })).statusCode, 400);
+  const lourde = await appel("analyser-photo", { image: "data:image/jpeg;base64," + "A".repeat(3_900_000) });
+  assert.equal(lourde.statusCode, 413);
+  for (let i = 0; i < 3; i++) assert.equal((await appel("analyser-photo", { image: IMAGE })).statusCode, 200);
+  const r = await appel("analyser-photo", { image: IMAGE });
+  assert.equal(r.statusCode, 429);
+  assert.equal(lire(r).erreur, "Quota de photos du jour atteint");
+  assert.equal(appelsOpenAI.length, 3); // le refus ne coûte rien
+});
+
+test("import : nouveau film complet + exemplaire, tags filtrés sur la liste autorisée", async () => {
+  const r = await appel("importer", { elements: [{ tmdbId: 949, support: "Blu-ray", emplacement: "Salon, étagère 2", steelbook: false }] });
+  assert.equal(r.statusCode, 200, r.body);
+  const [res] = lire(r).resultats;
+  assert.equal(res.statut, "film_et_exemplaire");
+  const film = tables.FILMS[res.filmId];
+  assert.equal(film.Titre, "Heat");
+  assert.equal(film["Année"], 1995);
+  assert.equal(film["Durée"], 170);
+  assert.equal(film["Note TMDb /10"], 7.9);
+  assert.equal(film["ID TMDb"], 949);
+  assert.deepEqual(film.Affiche, [{ url: "https://image.tmdb.org/t/p/w500/heat.jpg" }]);
+  assert.deepEqual(film["Réalisateurs"], ["Michael Mann"]);
+  assert.equal(film["Acteurs principaux"].length, 5);
+  assert.deepEqual(film["Tags / ambiance"], ["Tendu", "Intense"]);
+  assert.equal(film["Résumé IA"], "Un duel entre un flic et un braqueur.");
+  assert.equal(film["À enrichir"], false);
+  const ex = tables.EXEMPLAIRES[res.exemplaireId];
+  assert.deepEqual(ex.Film, [res.filmId]);
+  assert.equal(ex.Support, "Blu-ray");
+  assert.equal(ex.Emplacement, "Salon, étagère 2");
+  assert.equal(ex.Exemplaire, "Heat — Blu-ray");
+  assert.equal(appelsOpenAI.at(-1).model, "gpt-6-luna");
+});
+
+test("import : film existant → exemplaire seul ; doublon refusé sauf confirmation ; même film deux fois dans le lot", async () => {
+  const r = await appel("importer", {
+    elements: [
+      { tmdbId: 348, support: "Blu-ray", coffret: "Quadrilogie Alien" },
+      { tmdbId: 348, support: "DVD" },
+      { tmdbId: 348, support: "Blu-ray" },
+      { tmdbId: 348, support: "DVD", doublon: true },
+    ],
+  });
+  const statuts = lire(r).resultats.map((x) => x.statut);
+  assert.deepEqual(statuts, ["exemplaire", "doublon", "doublon", "exemplaire"]);
+  assert.equal(nbFilms(), 1);
+  assert.equal(nbEx(), 3);
+  assert.equal(appelsOpenAI.length, 0); // pas de tags pour un film déjà en base
+  const coffret = Object.values(tables.EXEMPLAIRES).find((e) => e.Coffret);
+  assert.equal(coffret.Exemplaire, "alien — Blu-ray (Quadrilogie Alien)");
+});
+
+test("import : données refusées et erreurs isolées", async () => {
+  assert.equal((await appel("importer", { elements: [] })).statusCode, 400);
+  assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "VHS" }] })).statusCode, 400);
+  assert.equal((await appel("importer", { elements: [{ tmdbId: "abc", support: "DVD" }] })).statusCode, 400);
+  assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "DVD", coffret: { x: 1 } }] })).statusCode, 400);
+  assert.equal((await appel("importer", { elements: Array(41).fill({ tmdbId: 949, support: "DVD" }) })).statusCode, 400);
+  // un ID TMDb inexistant n'empêche pas le reste du lot
+  const r = await appel("importer", { elements: [{ tmdbId: 1, support: "DVD" }, { tmdbId: 949, support: "DVD" }] });
+  assert.deepEqual(lire(r).resultats.map((x) => x.statut), ["erreur", "film_et_exemplaire"]);
+});
+
+test("similarité de titres tolérante aux accents et à la ponctuation", () => {
+  assert.equal(_interne.similarite("L'Odyssée de Pi", "l odyssee de pi"), 1);
+  assert.ok(_interne.similarite("Interstelar", "Interstellar") > 0.85);
+  assert.ok(_interne.similarite("Heat", "Collateral") < 0.2);
+});
