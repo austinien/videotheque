@@ -6,46 +6,25 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://*.functions.fnc.fr-par.scw.cloud https://accounts.google.com/gsi/; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: https:; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <title>Ma Vidéothèque</title>
-  <style>
-    body { font-family: system-ui, sans-serif; max-width: 600px; margin: auto; padding: 24px; background: #111; color: #eee; }
-    h1 { text-align: center; margin-bottom: 35px; }
-    h2 { font-size: 18px; margin-top: 40px; }
-    label { display: block; margin-top: 20px; margin-bottom: 8px; font-weight: 600; }
-    select, textarea, input, button { width: 100%; box-sizing: border-box; padding: 14px; border-radius: 10px; font-size: 16px; }
-    select, textarea, input { background: #222; color: white; border: 1px solid #444; }
-    input[inputmode="numeric"] { letter-spacing: 6px; text-align: center; font-size: 22px; }
-    textarea { min-height: 110px; resize: vertical; }
-    button { margin-top: 20px; border: 0; cursor: pointer; font-weight: 700; }
-    button.secondaire { background: transparent; color: #aaa; border: 1px solid #444; font-weight: 400; }
-    .separateur { text-align: center; color: #888; margin: 28px 0 16px; }
-    #google { display: flex; justify-content: center; min-height: 44px; }
-    #resultat { margin-top: 30px; line-height: 1.6; white-space: pre-wrap; }
-    .message { margin-top: 16px; min-height: 1.2em; color: #f9b; }
-    .message.ok { color: #9f9; }
-    #bonjour { text-align: center; color: #aaa; }
-    [hidden] { display: none !important; }
-    .carte { display: flex; gap: 12px; background: #1b1b1b; border: 1px solid #333; border-radius: 12px; padding: 12px; margin-top: 12px; }
-    .carte.a_verifier, .carte.introuvable, .carte.a_identifier { border-color: #c80; }
-    .carte.serie, .carte.ignore { opacity: .55; }
-    .carte.importe { border-color: #364; }
-    .carte .sans-affiche { width: 70px; height: 105px; border-radius: 6px; background: #2a2a2a; flex: none; }
-    .carte img { width: 70px; height: 105px; object-fit: cover; border-radius: 6px; background: #333; flex: none; }
-    .carte .corps { flex: 1; min-width: 0; }
-    .carte .lu { color: #999; font-size: 13px; }
-    .carte select, .carte input[type=text] { padding: 8px; font-size: 14px; margin-top: 6px; }
-    .carte label { display: inline; margin: 0; font-weight: 400; font-size: 14px; }
-    .carte input[type=checkbox] { width: auto; }
-    .badge { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #333; margin: 4px 4px 0 0; }
-    .badge.alerte { background: #642; color: #fc9; }
-    .badge.ok { background: #243; color: #9f9; }
-    .ligne { display: flex; gap: 12px; align-items: center; margin-top: 6px; flex-wrap: wrap; }
-  </style>
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f6f4f1">
+  <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
 </head>
 <body>
-  <h1>🎬 Ma Vidéothèque</h1>
+ <div class="page">
+  <header class="entete">
+    <h1><span class="logo" aria-hidden="true">🎬</span>Ma Vidéothèque</h1>
+    <div class="choix-theme" role="group" aria-label="Thème">
+      <button type="button" data-choix-theme="clair" title="Thème clair" aria-label="Thème clair">☀️</button>
+      <button type="button" data-choix-theme="auto" title="Comme le téléphone" aria-label="Thème automatique, comme le téléphone">📱</button>
+      <button type="button" data-choix-theme="sombre" title="Thème sombre" aria-label="Thème sombre">🌙</button>
+    </div>
+  </header>
 
   <!-- Écran de connexion -->
-  <section id="ecran-connexion" hidden>
+  <section id="ecran-connexion" class="panneau" hidden>
+    <h2>Connexion</h2>
     <label for="profil">Qui es-tu ?</label>
     <select id="profil"><option>Chargement...</option></select>
 
@@ -62,32 +41,19 @@
   </section>
 
   <!-- Application -->
-  <section id="ecran-app" hidden>
-    <p id="bonjour"></p>
+  <div id="ecran-app" hidden>
+    <section class="panneau">
+      <p id="bonjour"></p>
+      <label for="demande">Que veux-tu regarder ?</label>
+      <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
 
-    <label for="demande">Que veux-tu regarder ?</label>
-    <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
+      <button id="chercher">✨ Trouve-moi un film</button>
+      <div id="chargement" hidden>Je cherche dans la vidéothèque…</div>
+      <div id="resultat"></div>
+    </section>
 
-    <button id="chercher">Trouve-moi un film</button>
-    <div id="chargement" hidden>Je cherche dans la vidéothèque…</div>
-    <div id="resultat"></div>
-
-    <h2>Mon compte</h2>
-    <label for="nouveau-pin">Changer mon PIN (6 chiffres ou plus)</label>
-    <input id="nouveau-pin" type="password" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12">
-    <button id="btn-mon-pin" class="secondaire">Enregistrer mon PIN</button>
-
-    <div id="bloc-admin" hidden>
-      <label for="admin-membre">Définir le PIN d'un membre (son identifiant)</label>
-      <input id="admin-membre" list="liste-membres" autocomplete="off" placeholder="ex. julien">
-      <datalist id="liste-membres"></datalist>
-      <input id="admin-pin" type="password" placeholder="Nouveau PIN" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12" style="margin-top:8px">
-      <button id="btn-admin-pin" class="secondaire">Enregistrer ce PIN</button>
-    </div>
-    <div id="msg-compte" class="message" role="status"></div>
-
-    <div id="bloc-import" hidden>
-      <h2>Ajouter des films depuis une photo</h2>
+    <section id="bloc-import" class="panneau" hidden>
+      <h2>📷 Ajouter des films depuis une photo</h2>
       <label for="photo">Photos d'étagères, de tranches ou de jaquettes (10 max à la fois)</label>
       <input id="photo" type="file" accept="image/*" multiple>
       <label for="emplacement">Emplacement (facultatif, pour tout le lot)</label>
@@ -96,11 +62,30 @@
       <div id="cartes"></div>
       <button id="btn-importer" hidden>Importer la sélection</button>
       <button id="btn-vider" class="secondaire" hidden>Vider la liste</button>
-    </div>
+    </section>
 
-    <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
-    <button id="btn-deconnexion-partout" class="secondaire">Déconnecter tous mes appareils</button>
-  </section>
+    <details class="panneau">
+      <summary>⚙️ Mon compte</summary>
+      <label for="nouveau-pin">Changer mon PIN (6 chiffres ou plus)</label>
+      <input id="nouveau-pin" type="password" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12">
+      <button id="btn-mon-pin" class="secondaire">Enregistrer mon PIN</button>
+
+      <div id="bloc-admin" hidden>
+        <label for="admin-membre">Définir le PIN d'un membre (son identifiant)</label>
+        <input id="admin-membre" list="liste-membres" autocomplete="off" placeholder="ex. julien">
+        <datalist id="liste-membres"></datalist>
+        <input id="admin-pin" type="password" placeholder="Nouveau PIN" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12" style="margin-top:8px">
+        <button id="btn-admin-pin" class="secondaire">Enregistrer ce PIN</button>
+      </div>
+      <div id="msg-compte" class="message" role="status"></div>
+
+      <div class="boutons-bas">
+        <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
+        <button id="btn-deconnexion-partout" class="discret">Déconnecter tous mes appareils</button>
+      </div>
+    </details>
+  </div>
+ </div>
 
   <script src="app.js"></script>
 </body>
