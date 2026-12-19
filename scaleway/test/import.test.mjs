@@ -27,6 +27,8 @@ const TMDB = {
   9989: { id: 9989, title: "Amour & Amnésie", original_title: "50 First Dates", release_date: "2004-02-13", vote_count: 6000 },
   157336: { id: 157336, title: "Interstellar", original_title: "Interstellar", release_date: "2014-11-05", vote_count: 30000 },
 };
+// même numéro que le film Alien (348) pour vérifier que films et séries ne se confondent pas
+const TV = { 1001: { id: 1001, name: "Il était une fois... les Amériques", original_name: "Il était une fois... les Amériques", first_air_date: "1991-10-01", vote_count: 80, poster_path: "/am.jpg" } };
 const DETAILS = {
   949: {
     ...TMDB[949], overview: "Un braqueur et un flic.", runtime: 170, vote_average: 7.94,
@@ -43,9 +45,11 @@ function rechercheTmdb(q, annee) {
 let tables, appelsOpenAI, reponseVision, reponseTags;
 function evaluer(formule, id, f) {
   const lit = (s) => JSON.parse(s);
-  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=\{|RECORD_ID)/) : [formule];
+  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=AND\(|RECORD_ID)/) : [formule];
   return conds.some((c) => {
     let m;
+    if ((m = /^AND\(\{ID TMDb\}=(\d+),\{Type\}(!?=)"Série"\)$/.exec(c)))
+      return Number(f["ID TMDb"]) === Number(m[1]) && ((f.Type === "Série") === (m[2] === "="));
     if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "") === lit(m[2]);
     if ((m = /^\{([^}]+)\}=(\d+)$/.exec(c))) return Number(f[m[1]]) === Number(m[2]);
     if ((m = /^RECORD_ID\(\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return id === lit(m[1]);
@@ -66,6 +70,9 @@ globalThis.fetch = async (input, opts = {}) => {
   }
   if (url.hostname === "api.themoviedb.org") {
     assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
+    if (url.pathname === "/3/search/tv")
+      return rep(200, { results: url.searchParams.get("query").toLowerCase().includes("amériques") ? [TV[1001]] : [] });
+    if (url.pathname === "/3/tv/1001") return rep(200, { ...TV[1001], overview: "Une famille traverse l'histoire de l'Amérique.", episode_run_time: [26], vote_average: 7.3, genres: [{ name: "Animation" }, { name: "Familial" }], created_by: [{ name: "Albert Barillé" }], credits: { cast: [{ name: "Roger Carel" }] } });
     if (url.pathname === "/3/search/person")
       return rep(200, { results: url.searchParams.get("query") === "David Cronenberg" ? [{ id: 224, name: "David Cronenberg" }] : [] });
     if (url.pathname === "/3/person/224/movie_credits") return rep(200, { cast: [], crew: [TMDB[884], { id: 7, title: "La Mouche", original_title: "The Fly", release_date: "1986-08-15" }] });
@@ -160,8 +167,11 @@ test("analyse : candidats TMDb, existant signalé, série mise de côté, rien d
   assert.equal(inter.steelbook, true);
   assert.equal(inter.support, "UHD Blu-ray");
 
-  assert.equal(serie.statut, "serie");
-  assert.deepEqual(serie.candidats, []);
+  assert.equal(serie.media, "serie");
+  assert.equal(serie.choix, 1001);
+  assert.equal(serie.candidats[0].titre, "Il était une fois... les Amériques");
+  assert.equal(serie.candidats[0].annee, 1991);
+  assert.equal(serie.candidats[0].dejaDansLaBase, null);
 
   // l'image est bien envoyée à OpenAI, avec le schéma JSON strict
   const [vision] = appelsOpenAI;
@@ -255,6 +265,27 @@ test("analyse : les noms lus sur le boîtier et le titre original départagent l
   assert.equal(amour.choix, 9989);
   assert.equal(amour.edition, "Version longue");
   assert.equal(amour.coffret, "Spécial hits comédies");
+});
+
+test("séries : import avec le Type Série, créateurs, et pas de confusion avec un film de même ID TMDb", async () => {
+  const r = await appel("importer", { elements: [{ tmdbId: 1001, media: "serie", support: "DVD", edition: "Intégrale 6 DVD" }] });
+  const [res] = lire(r).resultats;
+  assert.equal(res.statut, "film_et_exemplaire", r.body);
+  const serie = tables.FILMS[res.filmId];
+  assert.equal(serie.Type, "Série");
+  assert.equal(serie.Titre, "Il était une fois... les Amériques");
+  assert.equal(serie["Année"], 1991);
+  assert.equal(serie["Durée"], 26);
+  assert.deepEqual(serie["Réalisateurs"], ["Albert Barillé"]);
+  assert.equal(tables.EXEMPLAIRES[res.exemplaireId]["Édition"], "Intégrale 6 DVD");
+  assert.match(appelsOpenAI.at(-1).input[0].content[0].text, /^Analyse la série suivante/);
+  // un 2e import de la série est un doublon, mais le film d'ID identique reste distinct
+  const r2 = await appel("importer", { elements: [{ tmdbId: 1001, media: "serie", support: "DVD" }, { tmdbId: 348, media: "film", support: "Blu-ray" }] });
+  assert.deepEqual(lire(r2).resultats.map((x) => x.statut), ["doublon", "exemplaire"]);
+  tables.FILMS[ALIEN]["ID TMDb"] = 1001; // même numéro, mais c'est un film
+  const r3 = await appel("importer", { elements: [{ tmdbId: 1001, media: "serie", support: "Blu-ray" }] });
+  assert.equal(lire(r3).resultats[0].filmId, res.filmId);
+  assert.equal((await appel("importer", { elements: [{ tmdbId: 1001, media: "jeu", support: "DVD" }] })).statusCode, 400);
 });
 
 test("similarité de titres tolérante aux accents et à la ponctuation", () => {
