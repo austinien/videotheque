@@ -1,0 +1,43 @@
+# Import des films depuis des photos — mise en place
+
+Statut : **code testé localement** (tests automatisés avec OpenAI, TMDb et Airtable simulés ; écran testé dans un navigateur avec une API simulée). **Rien n'est déployé, et aucun appel réel à OpenAI ou TMDb n'a encore été fait** : le format de réponse OpenAI (API Responses, sortie JSON stricte) et la création automatique des GENRES / PERSONNES par Airtable (`typecast`) sont à vérifier au premier essai réel.
+
+Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
+
+## Fonctionnement
+
+| Étape | Route | Écrit dans Airtable ? |
+|---|---|---|
+| Lecture d'une photo | `POST /analyser-photo` `{image}` | Non (seulement le compteur de quota) |
+| Validation | écran « Ajouter des films », dans l'app | Non |
+| Import | `POST /importer` `{elements:[{tmdbId, support, coffret?, steelbook?, emplacement?, doublon?}]}` | Oui : FILMS (si nouveau) + EXEMPLAIRES |
+
+- Les deux routes sont **réservées à un compte Admin** de la table ACCES (vérifié côté serveur à partir de la session).
+- La photo est réduite à 2048 px dans le navigateur, envoyée à OpenAI (`store: false`), puis oubliée : elle n'est stockée nulle part.
+- Pour chaque titre lu, le serveur cherche 3 candidats TMDb (titre + année, puis sans année, et titre original s'il est écrit sur le boîtier) et indique si l'ID TMDb est déjà dans FILMS, avec les supports des exemplaires existants.
+- Les noms lus sur le boîtier (« de David Cronenberg », « Leslie Howard, Bette Davis ») sont cherchés dans TMDb : un candidat de leur filmographie est remonté et marqué « Confirmé par le casting ». C'est ce qui départage les homonymes et les remakes (Crash, L'Emprise, Dracula…).
+- La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, boîtiers coupés au bord ignorés, mentions « Version longue », « Édition spéciale » reprises dans Édition.
+- À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
+- Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
+- Séries : signalées mais pas importées pour l'instant (FILMS n'a pas de type de contenu).
+
+## Coûts
+
+- Lecture : modèle `OPENAI_MODELE_VISION` (défaut `gpt-6.1-terra`, 1 $ / 5 $ par million de jetons en entrée / sortie au 19 déc. 2026). Le nombre de jetons de chaque photo s'affiche à l'écran.
+- Tags et résumé : `OPENAI_MODELE_TEXTE` (défaut `gpt-6-luna`), un appel par **nouveau** film.
+- Quota : `PHOTOS_QUOTA_JOUR` (défaut 30 photos par jour pour toute la famille), vérifié **avant** l'appel OpenAI.
+- La limite de dépense du projet OpenAI affichée « Limit not enforced » ne bloque rien. Le plafond réel est le crédit prépayé, si la recharge automatique est désactivée.
+
+## Mise en place (écran par écran, avec captures si l'interface diffère)
+
+1. **OpenAI** : créer une clé restreinte dédiée « videotheque-api » (droit d'écriture sur Responses uniquement si l'option existe) et la coller directement dans le secret Scaleway `OPENAI_API_KEY`.
+2. **TMDb** : themoviedb.org → Paramètres → API → « Jeton d'accès en lecture à l'API » (le long jeton v4, pas la clé v3), à coller dans le secret Scaleway `TMDB_TOKEN`.
+3. **Scaleway** : sauvegarder le code actuel de `videotheque-api`, ajouter les deux secrets, éventuellement les variables `OPENAI_MODELE_VISION`, `OPENAI_MODELE_TEXTE`, `PHOTOS_QUOTA_JOUR`, remplacer le code par `scaleway/handler.js`, Deploy. Vérifier que le délai maximal (timeout) de la fonction est d'au moins 120 s.
+4. **GitHub Pages** : fusionner la PR (`index.html`, `app.js`).
+5. **Premier essai** : une photo de 5 à 10 boîtiers connus, vérifier les cartes, importer 1 ou 2 films, contrôler FILMS / EXEMPLAIRES / GENRES / PERSONNES dans Airtable.
+
+## Tests
+
+```
+cd scaleway && npm test
+```

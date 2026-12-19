@@ -45,6 +45,7 @@ function afficherApp(membre) {
   $("ecran-app").hidden = false;
   $("bonjour").textContent = "Connecté·e en tant que " + membre.prenom;
   $("bloc-admin").hidden = !membre.admin;
+  $("bloc-import").hidden = !membre.admin;
   if (membre.admin) chargerMembresAdmin();
 }
 
@@ -167,6 +168,162 @@ $("btn-deconnexion-partout").addEventListener("click", async () => {
   } catch {}
   deconnecterLocalement("Tous tes appareils ont été déconnectés.");
 });
+
+// ---------- Import depuis des photos (admin) ----------
+// Rien n'est écrit dans Airtable avant « Importer la sélection ».
+const SUPPORTS = ["DVD", "Blu-ray", "UHD Blu-ray", "Blu-ray 3D"];
+const STATUTS = {
+  sur: ["Identifié", "ok"],
+  a_verifier: ["À vérifier", "alerte"],
+  introuvable: ["Introuvable sur TMDb", "alerte"],
+  a_identifier: ["Coffret ou titre à identifier", "alerte"],
+  serie: ["Série : pas encore gérée", ""],
+};
+let lignesImport = [];
+
+function el(tag, props = {}, ...enfants) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") e.className = v;
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...enfants.filter((x) => x !== null && x !== undefined));
+  return e;
+}
+
+// Réduit la photo (2048 px max) et la convertit en JPEG pour limiter le coût et la taille.
+async function preparerPhoto(fichier) {
+  const bitmap = await createImageBitmap(fichier);
+  const echelle = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+  const canvas = el("canvas", { width: Math.round(bitmap.width * echelle), height: Math.round(bitmap.height * echelle) });
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL("image/jpeg", 0.85);
+}
+
+function choixCourant(ligne) {
+  return ligne.element.candidats.find((c) => c.tmdbId === ligne.choix) || null;
+}
+
+function dejaDansLaListe(ligne) {
+  return lignesImport.some((l) => l !== ligne && l.importer && l.choix === ligne.choix && l.support === ligne.support && lignesImport.indexOf(l) < lignesImport.indexOf(ligne));
+}
+
+function dessinerCartes() {
+  const cartes = lignesImport.map((ligne) => {
+    const e = ligne.element;
+    const c = choixCourant(ligne);
+    const [libelle, classe] = STATUTS[e.statut] || ["?", ""];
+    const badges = [el("span", { class: "badge " + classe, textContent: libelle })];
+    if (c && c.dejaDansLaBase) {
+      const sup = c.dejaDansLaBase.supports.join(", ") || "sans exemplaire";
+      const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
+      badges.push(el("span", { class: "badge " + (doublon ? "alerte" : ""), textContent: "Déjà dans la base (" + sup + ")" }));
+    } else if (c) badges.push(el("span", { class: "badge ok", textContent: "Nouveau film" }));
+    if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
+    if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
+
+    const corps = el("div", { class: "corps" },
+      el("div", { class: "lu", textContent: "Lu : « " + e.titreLu + " »" + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
+      el("div", {}, ...badges));
+
+    if (e.candidats.length) {
+      const select = el("select", { "aria-label": "Film TMDb" },
+        ...e.candidats.map((k) => el("option", { value: String(k.tmdbId), textContent: k.titre + (k.annee ? " (" + k.annee + ")" : "") + (k.titreOriginal && k.titreOriginal !== k.titre ? " · " + k.titreOriginal : "") })));
+      select.value = String(ligne.choix);
+      select.addEventListener("change", () => { ligne.choix = Number(select.value); dessinerCartes(); });
+      const support = el("select", { "aria-label": "Support" },
+        el("option", { value: "", textContent: "Support ?" }), ...SUPPORTS.map((s) => el("option", { value: s, textContent: s })));
+      support.value = ligne.support || "";
+      support.addEventListener("change", () => { ligne.support = support.value || null; dessinerCartes(); });
+      const coche = el("input", { type: "checkbox", checked: ligne.importer, id: "imp-" + ligne.n });
+      coche.addEventListener("change", () => { ligne.importer = coche.checked; dessinerCartes(); });
+      const steel = el("input", { type: "checkbox", checked: ligne.steelbook, id: "steel-" + ligne.n });
+      steel.addEventListener("change", () => { ligne.steelbook = steel.checked; });
+      corps.append(select, support,
+        el("div", { class: "ligne" },
+          el("span", {}, coche, " ", el("label", { htmlFor: "imp-" + ligne.n, textContent: "Importer" })),
+          el("span", {}, steel, " ", el("label", { htmlFor: "steel-" + ligne.n, textContent: "Steelbook" }))));
+      if (ligne.resultat) corps.append(el("div", { class: "badge " + (ligne.resultat.ok ? "ok" : "alerte"), textContent: ligne.resultat.texte }));
+    }
+    const img = c && c.affiche ? el("img", { alt: "", src: c.affiche }) : el("div", { class: "sans-affiche" });
+    const etat = ligne.resultat && ligne.resultat.ok ? "importe" : ligne.importer ? e.statut : "ignore";
+    return el("div", { class: "carte " + etat }, img, corps);
+  });
+  $("cartes").replaceChildren(...cartes);
+  const n = lignesImport.filter((l) => l.importer).length;
+  $("btn-importer").hidden = !lignesImport.length;
+  $("btn-vider").hidden = !lignesImport.length;
+  $("btn-importer").textContent = "Importer la sélection (" + n + ")";
+}
+
+let compteurLignes = 0;
+$("photo").addEventListener("change", async () => {
+  const fichier = $("photo").files[0];
+  if (!fichier) return;
+  $("photo").disabled = true;
+  message("msg-import", "Lecture de la photo… (20 à 60 secondes)");
+  try {
+    const image = await preparerPhoto(fichier);
+    const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
+    for (const e of r.elements) {
+      const ligne = { n: ++compteurLignes, element: e, choix: e.choix, support: e.support, steelbook: e.steelbook, importer: false };
+      ligne.importer = e.type === "film" && !!e.choix && !e.doublonProbable;
+      lignesImport.push(ligne);
+      if (dejaDansLaListe(ligne)) ligne.importer = false;
+    }
+    const u = r.usage ? " · " + r.usage.entree + " + " + r.usage.sortie + " jetons (" + r.modele + ")" : "";
+    message("msg-import", r.elements.length + " boîtier(s) lu(s). Vérifie les cartes orange, puis importe." + u, true);
+    dessinerCartes();
+  } catch (e) {
+    message("msg-import", e.message);
+  } finally {
+    $("photo").disabled = false;
+    $("photo").value = "";
+  }
+});
+
+$("btn-importer").addEventListener("click", async () => {
+  const choisies = lignesImport.filter((l) => l.importer && !(l.resultat && l.resultat.ok));
+  if (!choisies.length) return message("msg-import", "Rien de coché à importer.");
+  if (choisies.some((l) => !l.support)) return message("msg-import", "Choisis le support de chaque film coché.");
+  const emplacement = $("emplacement").value.trim();
+  $("btn-importer").disabled = true;
+  message("msg-import", "Import en cours…");
+  try {
+    for (let i = 0; i < choisies.length; i += 40) {
+      const lot = choisies.slice(i, i + 40);
+      const r = await api("/importer", {
+        methode: "POST",
+        corps: {
+          elements: lot.map((l) => ({
+            tmdbId: l.choix, support: l.support, steelbook: l.steelbook,
+            coffret: l.element.coffret || undefined, edition: l.element.edition || undefined, emplacement: emplacement || undefined,
+            doublon: l.confirmerDoublon === true,
+          })),
+        },
+      });
+      r.resultats.forEach((res, k) => {
+        const l = lot[k];
+        const ok = res.statut === "film_et_exemplaire" || res.statut === "exemplaire";
+        l.resultat = { ok, texte: ok ? (res.statut === "exemplaire" ? "Exemplaire ajouté" : "Film et exemplaire ajoutés") : res.message || "Erreur" };
+        if (ok) l.importer = false;
+        // Un doublon refusé : un 2e clic sur Importer le confirmera.
+        if (res.statut === "doublon") { l.confirmerDoublon = true; l.resultat.texte += " · recoche et réimporte si c'est un 2e exemplaire"; l.importer = false; }
+      });
+    }
+    const ok = choisies.filter((l) => l.resultat && l.resultat.ok).length;
+    message("msg-import", ok + " sur " + choisies.length + " importé(s).", ok === choisies.length);
+  } catch (e) {
+    message("msg-import", e.message);
+  } finally {
+    $("btn-importer").disabled = false;
+    dessinerCartes();
+  }
+});
+
+$("btn-vider").addEventListener("click", () => { lignesImport = []; dessinerCartes(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
 (async () => {

@@ -8,11 +8,16 @@
 //   SESSION_JOURS       durée de session, défaut 30
 //   RECO_QUOTA_JOUR     recommandations par membre et par jour, défaut 20
 //   RECO_QUOTA_TOTAL    recommandations par jour pour toute la famille, défaut 60
+//   PHOTOS_QUOTA_JOUR   photos analysées par jour (toute la famille), défaut 30
+//   OPENAI_MODELE_VISION  modèle qui lit les photos, défaut gpt-6.1-terra
+//   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 // Secrets :
 //   SESSION_SECRET      >= 32 caractères aléatoires (signature des jetons)
 //   PIN_PEPPER          >= 32 caractères aléatoires (mélangé au PIN avant scrypt)
 //   AIRTABLE_TOKEN      jeton personnel Airtable limité à la base
 //   MAKE_RECOMMANDATION_URL
+//   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
+//   TMDB_TOKEN          jeton de lecture TMDb (v4 « API Read Access Token »)
 
 import crypto from "node:crypto";
 
@@ -101,6 +106,9 @@ async function handle(event) {
       };
     }
     if (route === "definir-pin" && methode === "POST") return json(200, await definirPin(session, lireCorps(event)));
+    if (route === "analyser-photo" && methode === "POST")
+      return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
+    if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
 
     return json(404, { erreur: "Route inconnue" });
   } catch (e) {
@@ -136,10 +144,10 @@ function ipClient(headers) {
   return xff.split(",")[0].trim() || "inconnue";
 }
 
-function lireCorps(event) {
+function lireCorps(event, max = 4096) {
   let brut = event.body || "";
   if (event.isBase64Encoded) brut = Buffer.from(brut, "base64").toString("utf8");
-  if (brut.length > 4096) throw new HttpError(413, "Requête trop volumineuse");
+  if (brut.length > max) throw new HttpError(413, "Requête trop volumineuse");
   if (!brut) return {};
   try {
     const obj = JSON.parse(brut);
@@ -508,5 +516,489 @@ async function recommander(session, corps) {
   return r.text();
 }
 
+// =====================================================================
+// ---------- Import depuis des photos (réservé à l'administrateur) ----------
+// =====================================================================
+// 1) POST /analyser-photo { image: "data:image/jpeg;base64,..." }
+//    → OpenAI lit la photo, TMDb propose des candidats, Airtable dit ce qui existe déjà.
+//    N'écrit RIEN dans Airtable (sauf le compteur de quota).
+// 2) POST /importer { elements: [{ tmdbId, support, coffret?, steelbook?, edition?, emplacement?, doublon? }] }
+//    → relit TMDb côté serveur, crée le FILM si besoin (dédoublonnage par ID TMDb), puis l'EXEMPLAIRE.
+
+const PHOTO_CORPS_MAX = 4_000_000; // ~3 Mo d'image en base64
+const PHOTO_IMAGE_MAX = 3_800_000;
+const OBJETS_MAX = 40; // titres retenus par photo
+const IMPORT_MAX = 40; // éléments par import
+const TABLE_FILMS = "FILMS";
+const TABLE_EXEMPLAIRES = "EXEMPLAIRES";
+const SUPPORTS = ["DVD", "Blu-ray", "UHD Blu-ray", "Blu-ray 3D"]; // = options du champ Support
+const TAGS = [
+  "Sombre", "Léger", "Drôle", "Mélancolique", "Émouvant", "Oppressant", "Angoissant", "Tendu", "Épique",
+  "Romantique", "Feel-good", "Cynique", "Absurde", "Lent", "Contemplatif", "Rythmé", "Intense", "Huis clos",
+  "Survie", "Mystère", "Cérébral", "Familial", "Violent", "Gore", "Effrayant", "Spectaculaire", "Aventure",
+  "Fantasy", "Héroïque", "Magique", "Poétique", "Historique", "Politique", "Psychologique",
+];
+const FF = {
+  titre: "Titre", titreOriginal: "Titre original", annee: "Année", affiche: "Affiche", synopsis: "Synopsis",
+  duree: "Durée", genres: "Genres", realisateurs: "Réalisateurs", acteurs: "Acteurs principaux",
+  noteTmdb: "Note TMDb /10", tags: "Tags / ambiance", idTmdb: "ID TMDb", exemplaires: "EXEMPLAIRES",
+  resumeIa: "Résumé IA", aVerifier: "À vérifier", aEnrichir: "À enrichir",
+};
+const FE = {
+  nom: "Exemplaire", film: "Film", support: "Support", edition: "Édition", coffret: "Coffret",
+  steelbook: "Steelbook", emplacement: "Emplacement", notes: "Notes",
+};
+
+function exigerAdmin(session) {
+  if (!session.acces.fields[F.admin]) throw new HttpError(403, "Réservé à l'administrateur");
+}
+
+// ----- OpenAI (API Responses, sortie JSON contrainte par un schéma) -----
+async function openaiJson(modele, contenu, nomSchema, schema, maxSortie) {
+  if (!env("OPENAI_API_KEY")) throw new HttpError(503, "Import photo non configuré (OpenAI)");
+  const r = await fetch("https://api.openai.com/v1/responses", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env("OPENAI_API_KEY")}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: modele,
+      input: [{ role: "user", content: contenu }],
+      text: { format: { type: "json_schema", name: nomSchema, schema, strict: true } },
+      max_output_tokens: maxSortie,
+      store: false,
+    }),
+    signal: AbortSignal.timeout(90000),
+  });
+  if (!r.ok) {
+    console.error("OpenAI", modele, r.status);
+    throw new HttpError(502, r.status === 429 ? "OpenAI : quota ou crédit épuisé" : "OpenAI n'a pas répondu");
+  }
+  const data = await r.json();
+  const texte = (data.output || [])
+    .flatMap((o) => o.content || [])
+    .filter((c) => c.type === "output_text")
+    .map((c) => c.text)
+    .join("");
+  try {
+    return { resultat: JSON.parse(texte), usage: data.usage || null };
+  } catch {
+    console.error("OpenAI : réponse non JSON", data.status);
+    throw new HttpError(502, "Réponse illisible d'OpenAI");
+  }
+}
+
+const SCHEMA_PHOTO = {
+  type: "object",
+  additionalProperties: false,
+  required: ["objets"],
+  properties: {
+    objets: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["titre_lu", "titre_probable", "titre_original", "annee", "personnes", "type", "support", "coffret", "edition", "steelbook", "confiance"],
+        properties: {
+          titre_lu: { type: "string" },
+          titre_probable: { type: "string" },
+          titre_original: { type: ["string", "null"] },
+          personnes: { type: "array", items: { type: "string" } },
+          annee: { type: ["integer", "null"] },
+          type: { type: "string", enum: ["film", "serie", "coffret", "inconnu"] },
+          support: { type: "string", enum: [...SUPPORTS, "inconnu"] },
+          coffret: { type: ["string", "null"] },
+          edition: { type: ["string", "null"] },
+          steelbook: { type: "boolean" },
+          confiance: { type: "string", enum: ["haute", "moyenne", "basse"] },
+        },
+      },
+    },
+  },
+};
+
+const CONSIGNE_PHOTO = `Tu reçois la photo d'une partie d'une collection de films physiques (DVD, Blu-ray, UHD), vus de face ou par la tranche.
+Les boîtiers peuvent être debout, couchés en pile, ou à l'envers : lis le texte dans tous les sens.
+Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de haut en bas.
+- titre_lu : le texte du titre tel qu'il est écrit sur le boîtier.
+- titre_probable : le titre du film tel qu'on le chercherait sur TMDb, en français si le boîtier est français. Corrige les fautes de lecture évidentes, n'invente rien.
+- titre_original : seulement s'il est écrit sur le boîtier en plus du titre français (ex. « Amour & Amnésie » + « 50 First Dates »), sinon null.
+- personnes : les noms d'acteurs ou de réalisateurs écrits sur le boîtier (ex. « de David Cronenberg », « Leslie Howard, Bette Davis »), sinon [] ; ils servent à distinguer les homonymes et les remakes.
+- annee : seulement si elle est écrite ou si tu es certain du film (sinon null). Attention aux remakes et homonymes.
+- type : film ; serie pour une série TV ou un dessin animé à épisodes (même en film d'animation) ; coffret si le boîtier contient plusieurs films que tu ne peux pas nommer un par un.
+  Une série en plusieurs volumes (« 01 » à « 08 », « vol. 5 à 8 », plusieurs coffrets « saison ») ne compte qu'une fois, volumes indiqués dans edition.
+  Si un boîtier ou un coffret liste clairement plusieurs films (compilation « Volume 7 » avec 4 titres, coffret « 3 DVD », « 4 DVD »), liste chaque film séparément avec le nom du coffret dans coffret.
+- support : "UHD Blu-ray" (bandeau noir, logo 4K Ultra HD), "Blu-ray 3D" (logo 3D), "Blu-ray" (bandeau ou boîtier bleu, logo Blu-ray Disc), "DVD" (logo DVD Video). "inconnu" si tu hésites.
+- edition : mentions comme « Version longue », « Édition spéciale », « Version non censurée », « 2 DVD », volumes d'une série ; sinon null.
+- steelbook : true seulement pour un boîtier métallique.
+- confiance : haute si le titre est net et sans ambiguïté, basse si tu devines.
+Ignore : les boîtiers coupés au bord de la photo ou à moitié cachés dont tu ne lis pas tout le titre, les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
+Plusieurs disques d'un même film (« DVD 1 », « DVD 2 complément », bonus) ne comptent qu'une fois, avec « 2 DVD » dans edition. Ne compte qu'une fois un même boîtier.`;
+
+// ----- TMDb -----
+async function tmdb(chemin, params = {}) {
+  if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré (TMDb)");
+  const url = new URL(`https://api.themoviedb.org/3/${chemin}`);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
+  const r = await fetch(url, {
+    headers: { Authorization: `Bearer ${env("TMDB_TOKEN")}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (r.status === 404) return null;
+  if (!r.ok) {
+    console.error("TMDb", chemin.split("?")[0], r.status);
+    throw new HttpError(502, "TMDb n'a pas répondu");
+  }
+  return r.json();
+}
+
+const normaliser = (s) =>
+  String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " et ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+// Similarité de Dice sur les bigrammes (0 à 1).
+function similarite(a, b) {
+  a = normaliser(a);
+  b = normaliser(b);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const bi = (s) => {
+    const m = new Map();
+    for (let i = 0; i < s.length - 1; i++) m.set(s.slice(i, i + 2), (m.get(s.slice(i, i + 2)) || 0) + 1);
+    return m;
+  };
+  const x = bi(a), y = bi(b);
+  let commun = 0;
+  for (const [k, n] of x) commun += Math.min(n, y.get(k) || 0);
+  return (2 * commun) / (Math.max(a.length - 1, 1) + Math.max(b.length - 1, 1));
+}
+
+const anneeDe = (d) => (d && /^\d{4}/.test(d) ? Number(d.slice(0, 4)) : null);
+const afficheUrl = (p, taille = "w185") => (p ? `https://image.tmdb.org/t/p/${taille}${p}` : null);
+
+function scorer(film, titre, annee) {
+  const sim = Math.max(similarite(titre, film.title), similarite(titre, film.original_title));
+  const a = anneeDe(film.release_date);
+  let s = sim;
+  if (annee && a) s += a === annee ? 0.25 : Math.abs(a - annee) === 1 ? 0.1 : -0.25;
+  s += Math.min(Math.log10((film.vote_count || 0) + 1) / 40, 0.1); // départage les homonymes obscurs
+  return { s, sim };
+}
+
+// Personnes lues sur le boîtier → films de leur filmographie dont le titre ressemble (départage homonymes / remakes).
+async function filmsDesPersonnes(personnes, titres) {
+  const out = new Map();
+  for (const nom of personnes.slice(0, 2)) {
+    const res = await tmdb("search/person", { query: nom, language: "fr-FR", include_adult: "false" });
+    const p = res && res.results && res.results[0];
+    if (!p || similarite(nom, p.name) < 0.7) continue;
+    const credits = await tmdb(`person/${p.id}/movie_credits`, { language: "fr-FR" });
+    for (const f of [...((credits && credits.cast) || []), ...((credits && credits.crew) || [])]) {
+      if (out.has(f.id)) continue;
+      const sim = Math.max(...titres.map((t) => Math.max(similarite(t, f.title), similarite(t, f.original_title))));
+      if (sim >= 0.7) out.set(f.id, f);
+    }
+  }
+  return out;
+}
+
+async function candidatsTmdb(titre, annee, { titreOriginal = null, personnes = [] } = {}) {
+  const titres = [titre, titreOriginal].filter(Boolean);
+  const chercherFilms = (q, p) => tmdb("search/movie", { query: q, language: "fr-FR", include_adult: "false", ...p });
+  const trouves = new Map();
+  for (const q of titres) {
+    let res = annee ? await chercherFilms(q, { year: annee }) : null;
+    if (!res || !res.results || !res.results.length) res = await chercherFilms(q, {});
+    for (const f of ((res && res.results) || []).slice(0, 10)) if (!trouves.has(f.id)) trouves.set(f.id, f);
+  }
+  const parPersonne = personnes.length ? await filmsDesPersonnes(personnes, titres) : new Map();
+  for (const [id, f] of parPersonne) if (!trouves.has(id)) trouves.set(id, f);
+
+  const liste = [...trouves.values()]
+    .map((f) => {
+      const sc = titres.map((t) => scorer(f, t, annee)).sort((x, y) => y.s - x.s)[0];
+      const personne = parPersonne.has(f.id);
+      return { f, s: sc.s + (personne ? 0.3 : 0), sim: sc.sim, personne };
+    })
+    .sort((x, y) => y.s - x.s)
+    .slice(0, 3);
+  return liste.map(({ f, s, sim, personne }) => ({
+    tmdbId: f.id,
+    titre: f.title,
+    titreOriginal: f.original_title,
+    annee: anneeDe(f.release_date),
+    affiche: afficheUrl(f.poster_path),
+    score: Math.round(s * 100) / 100,
+    similarite: Math.round(sim * 100) / 100,
+    personneConfirmee: personne,
+  }));
+}
+
+// Exécute fn sur chaque élément avec au plus n appels simultanés.
+async function parLots(elements, n, fn) {
+  const out = new Array(elements.length);
+  let i = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(n, elements.length) }, async () => {
+      while (i < elements.length) {
+        const k = i++;
+        out[k] = await fn(elements[k], k);
+      }
+    })
+  );
+  return out;
+}
+
+// ----- Airtable : ce qui existe déjà -----
+async function chercherTout(table, formule, champs) {
+  const recs = [];
+  let offset;
+  do {
+    const q = new URLSearchParams({ filterByFormula: formule, pageSize: "100" });
+    for (const c of champs || []) q.append("fields[]", c);
+    if (offset) q.set("offset", offset);
+    const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
+    recs.push(...(data.records || []));
+    offset = data.offset;
+  } while (offset);
+  return recs;
+}
+
+const ouFormule = (conds) => (conds.length === 1 ? conds[0] : `OR(${conds.join(",")})`);
+
+// Renvoie Map(tmdbId → { filmId, titre, exemplaires: [{id, support, coffret}] }).
+async function existantsParTmdb(ids) {
+  const uniques = [...new Set(ids.filter((x) => Number.isInteger(x) && x > 0))];
+  const res = new Map();
+  for (let i = 0; i < uniques.length; i += 40) {
+    const lot = uniques.slice(i, i + 40);
+    const films = await chercherTout(
+      TABLE_FILMS,
+      ouFormule(lot.map((id) => `{${FF.idTmdb}}=${id}`)),
+      [FF.titre, FF.idTmdb, FF.exemplaires]
+    );
+    for (const f of films) res.set(Number(f.fields[FF.idTmdb]), { filmId: f.id, titre: f.fields[FF.titre], exIds: f.fields[FF.exemplaires] || [], exemplaires: [] });
+  }
+  const exIds = [...res.values()].flatMap((v) => v.exIds);
+  const exParId = new Map();
+  for (let i = 0; i < exIds.length; i += 40) {
+    const lot = exIds.slice(i, i + 40);
+    const ex = await chercherTout(
+      TABLE_EXEMPLAIRES,
+      ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)),
+      [FE.support, FE.coffret]
+    );
+    for (const e of ex) exParId.set(e.id, { id: e.id, support: e.fields[FE.support] || null, coffret: e.fields[FE.coffret] || null });
+  }
+  for (const v of res.values()) {
+    v.exemplaires = v.exIds.map((id) => exParId.get(id)).filter(Boolean);
+    delete v.exIds;
+  }
+  return res;
+}
+
+// ----- /analyser-photo -----
+async function analyserPhoto(session, corps) {
+  exigerAdmin(session);
+  const image = corps.image;
+  if (typeof image !== "string" || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image))
+    throw new HttpError(400, "Image invalide (JPEG, PNG ou WebP attendu)");
+  if (image.length > PHOTO_IMAGE_MAX) throw new HttpError(413, "Photo trop lourde, réduis-la");
+  if (!env("OPENAI_API_KEY") || !env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
+
+  // Quota avant tout appel payant.
+  const jour = new Date().toISOString().slice(0, 10);
+  const cle = `photo:total:${jour}`;
+  const compteur = await lireCompteur(cle, 24 * HEURE);
+  if (compteur.nombre >= Number(env("PHOTOS_QUOTA_JOUR", 30))) throw new HttpError(429, "Quota de photos du jour atteint");
+  await incrementerCompteur(cle, compteur);
+
+  const modele = env("OPENAI_MODELE_VISION", "gpt-6.1-terra");
+  const { resultat, usage } = await openaiJson(
+    modele,
+    [
+      { type: "input_text", text: CONSIGNE_PHOTO },
+      { type: "input_image", image_url: image, detail: "high" },
+    ],
+    "boitiers",
+    SCHEMA_PHOTO,
+    4000
+  );
+  const objets = (Array.isArray(resultat.objets) ? resultat.objets : []).slice(0, OBJETS_MAX);
+
+  const elements = await parLots(objets, 5, async (o) => {
+    const titre = String(o.titre_probable || o.titre_lu || "").slice(0, 200).trim();
+    const annee = Number.isInteger(o.annee) && o.annee > 1880 && o.annee < 2100 ? o.annee : null;
+    const base = {
+      titreLu: String(o.titre_lu || "").slice(0, 200),
+      titreProbable: titre,
+      anneeLue: annee,
+      type: o.type,
+      support: SUPPORTS.includes(o.support) ? o.support : null,
+      titreOriginal: o.titre_original ? String(o.titre_original).slice(0, 200) : null,
+      personnes: (Array.isArray(o.personnes) ? o.personnes : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 4).map((x) => x.slice(0, 80)),
+      coffret: o.coffret ? String(o.coffret).slice(0, 200) : null,
+      edition: o.edition ? String(o.edition).slice(0, 200) : null,
+      steelbook: o.steelbook === true,
+      confianceLecture: o.confiance,
+      candidats: [],
+    };
+    if (o.type !== "film" || !titre) return base;
+    base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes });
+    return base;
+  });
+
+  const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => c.tmdbId)));
+  for (const e of elements) {
+    for (const c of e.candidats) {
+      const ex = existants.get(c.tmdbId);
+      c.dejaDansLaBase = ex ? { filmId: ex.filmId, supports: ex.exemplaires.map((x) => x.support).filter(Boolean), exemplaires: ex.exemplaires.length } : null;
+    }
+    const meilleur = e.candidats[0];
+    const ecart = e.candidats[1] ? meilleur.score - e.candidats[1].score : 1;
+    e.statut =
+      e.type === "serie" ? "serie"
+      : e.type !== "film" ? "a_identifier"
+      : !meilleur ? "introuvable"
+      : (meilleur.similarite >= 0.8 || meilleur.personneConfirmee) && ecart >= 0.15 && e.confianceLecture !== "basse" && e.support ? "sur"
+      : "a_verifier";
+    e.choix = meilleur ? meilleur.tmdbId : null;
+    if (meilleur && e.support && meilleur.dejaDansLaBase && meilleur.dejaDansLaBase.supports.includes(e.support))
+      e.doublonProbable = true;
+  }
+  return {
+    modele,
+    usage: usage ? { entree: usage.input_tokens, sortie: usage.output_tokens } : null,
+    elements,
+  };
+}
+
+// ----- Tags et résumé IA (à l'import, modèle texte peu coûteux) -----
+const SCHEMA_TAGS = {
+  type: "object",
+  additionalProperties: false,
+  required: ["tags", "resume"],
+  properties: {
+    tags: { type: "array", items: { type: "string", enum: TAGS } },
+    resume: { type: "string" },
+  },
+};
+
+async function tagsEtResume(d) {
+  const texte = `Analyse le film suivant à partir de son titre, synopsis, genres et durée.
+Choisis uniquement les tags pertinents (3 à 6) dans la liste autorisée.
+Écris un résumé de 2 phrases maximum, court, naturel, sans spoiler, qui permet de comprendre rapidement le type de film.
+Titre : ${d.title} (${anneeDe(d.release_date) || "?"})
+Synopsis : ${(d.overview || "").slice(0, 1500)}
+Genres : ${(d.genres || []).map((g) => g.name).join(", ")}
+Durée : ${d.runtime || "?"} min`;
+  const { resultat } = await openaiJson(env("OPENAI_MODELE_TEXTE", "gpt-6-luna"), [{ type: "input_text", text: texte }], "tags_resume", SCHEMA_TAGS, 400);
+  return {
+    tags: [...new Set((resultat.tags || []).filter((t) => TAGS.includes(t)))].slice(0, 6),
+    resume: String(resultat.resume || "").slice(0, 600),
+  };
+}
+
+// ----- /importer -----
+function validerElement(e) {
+  if (!e || typeof e !== "object") throw new HttpError(400, "Élément invalide");
+  const tmdbId = Number(e.tmdbId);
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0) throw new HttpError(400, "ID TMDb invalide");
+  if (!SUPPORTS.includes(e.support)) throw new HttpError(400, "Support invalide");
+  const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
+  return {
+    tmdbId,
+    support: e.support,
+    coffret: texte(e.coffret, 200),
+    edition: texte(e.edition, 200),
+    emplacement: texte(e.emplacement, 100),
+    steelbook: e.steelbook === true,
+    doublon: e.doublon === true,
+  };
+}
+
+async function importer(session, corps) {
+  exigerAdmin(session);
+  if (!Array.isArray(corps.elements) || !corps.elements.length) throw new HttpError(400, "Rien à importer");
+  if (corps.elements.length > IMPORT_MAX) throw new HttpError(400, `${IMPORT_MAX} éléments maximum par import`);
+  const elements = corps.elements.map(validerElement);
+  if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
+
+  const existants = await existantsParTmdb(elements.map((e) => e.tmdbId));
+  const details = new Map();
+  const resultats = [];
+  const jour = new Date().toISOString().slice(0, 10);
+
+  // Séquentiel : un même film peut revenir plusieurs fois dans le lot.
+  for (const e of elements) {
+    try {
+      let film = existants.get(e.tmdbId);
+      if (film && !e.doublon && film.exemplaires.some((x) => x.support === e.support)) {
+        resultats.push({ tmdbId: e.tmdbId, statut: "doublon", titre: film.titre, message: `Déjà présent en ${e.support}` });
+        continue;
+      }
+      let filmCree = false;
+      if (!film) {
+        let d = details.get(e.tmdbId);
+        if (!d) {
+          d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
+          if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
+          details.set(e.tmdbId, d);
+        }
+        let ia = null;
+        if (env("OPENAI_API_KEY")) {
+          try {
+            ia = await tagsEtResume(d);
+          } catch (err) {
+            console.error("Tags IA :", err.message);
+          }
+        }
+        const champs = {
+          [FF.titre]: d.title,
+          [FF.titreOriginal]: d.original_title,
+          [FF.annee]: anneeDe(d.release_date),
+          [FF.synopsis]: d.overview || undefined,
+          [FF.duree]: d.runtime || undefined,
+          [FF.noteTmdb]: typeof d.vote_average === "number" ? Math.round(d.vote_average * 10) / 10 : undefined,
+          [FF.idTmdb]: d.id,
+          [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
+          [FF.genres]: (d.genres || []).map((g) => g.name),
+          [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name),
+          [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name),
+          [FF.tags]: ia ? ia.tags : undefined,
+          [FF.resumeIa]: ia ? ia.resume : undefined,
+          [FF.aEnrichir]: false,
+          [FF.aVerifier]: false,
+        };
+        for (const k of Object.keys(champs)) if (champs[k] === undefined || champs[k] === null) delete champs[k];
+        const rec = await creer(TABLE_FILMS, champs);
+        film = { filmId: rec.id, titre: d.title, exemplaires: [] };
+        existants.set(e.tmdbId, film);
+        filmCree = true;
+      }
+      const nom = `${film.titre} — ${e.support}${e.coffret ? ` (${e.coffret})` : ""}`;
+      const ex = await creer(TABLE_EXEMPLAIRES, {
+        [FE.nom]: nom,
+        [FE.film]: [film.filmId],
+        [FE.support]: e.support,
+        ...(e.coffret ? { [FE.coffret]: e.coffret } : {}),
+        ...(e.edition ? { [FE.edition]: e.edition } : {}),
+        ...(e.emplacement ? { [FE.emplacement]: e.emplacement } : {}),
+        [FE.steelbook]: e.steelbook,
+        [FE.notes]: `Importé depuis une photo le ${jour}`,
+      });
+      film.exemplaires.push({ id: ex.id, support: e.support, coffret: e.coffret });
+      resultats.push({ tmdbId: e.tmdbId, statut: filmCree ? "film_et_exemplaire" : "exemplaire", titre: film.titre, filmId: film.filmId, exemplaireId: ex.id });
+    } catch (err) {
+      if (!(err instanceof HttpError)) console.error("Import", e.tmdbId, err.message);
+      resultats.push({ tmdbId: e.tmdbId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" });
+    }
+  }
+  return { resultats };
+}
+
 // Exporté pour les tests uniquement.
-export const _interne = { hacherPin, verifierPin, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles };
+export const _interne = { hacherPin, verifierPin, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
