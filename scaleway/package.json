@@ -1,0 +1,9 @@
+{
+  "name": "videotheque-api",
+  "private": true,
+  "type": "module",
+  "description": "Passerelle Scaleway Functions de Ma Vidéothèque (aucune dépendance)",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
