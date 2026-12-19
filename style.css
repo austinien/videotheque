@@ -114,8 +114,6 @@ button.discret:hover { color: var(--texte); filter: none; }
 
 .boutons-bas { margin-top: 8px; }
 
-.separateur { display: flex; align-items: center; gap: 12px; color: var(--texte-doux); margin: 24px 0 16px; font-size: 14px; }
-.separateur::before, .separateur::after { content: ""; flex: 1; height: 1px; background: var(--bordure); }
 #google { display: flex; justify-content: center; min-height: 44px; }
 
 .message { margin-top: 14px; min-height: 1.2em; color: var(--erreur); font-size: 15px; }

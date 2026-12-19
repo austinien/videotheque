@@ -11,7 +11,6 @@ Object.assign(process.env, {
   AIRTABLE_BASE_ID: "appTEST",
   AIRTABLE_TOKEN: "patTEST",
   SESSION_SECRET: "s".repeat(40),
-  PIN_PEPPER: "p".repeat(40),
   MAKE_RECOMMANDATION_URL: "https://hook.eu1.make.com/secret-reco",
   RECO_QUOTA_JOUR: "3",
   RECO_QUOTA_TOTAL: "5",
@@ -85,9 +84,9 @@ beforeEach(async () => {
   TOM = nouvelId(); JULIEN = nouvelId(); ANNE = nouvelId();
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true, "Email Google": "Tom@Example.com", "Hash PIN": await _interne.hacherPin("482915") },
-      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true, "Hash PIN": await _interne.hacherPin("736204") },
-      [ANNE]: { Identifiant: "anne-marie", "Prénom": ["Anne-Marie"], Actif: false, "Hash PIN": await _interne.hacherPin("555123") },
+      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true, "Email Google": "Tom@Example.com" },
+      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true, "Email Google": "julien@example.com" },
+      [ANNE]: { Identifiant: "anne-marie", "Prénom": ["Anne-Marie"], Actif: false, "Email Google": "am@example.com" },
     },
     COMPTEURS: {},
   };
@@ -101,8 +100,10 @@ const appel = (methode, route, { corps, jeton, origin = ORIGIN, ip = "1.2.3.4" }
     body: corps ? JSON.stringify(corps) : "",
   });
 const lire = (r) => JSON.parse(r.body);
-async function connecter(membre = "tom", pin = "482915") {
-  const r = await appel("POST", "connexion-pin", { corps: { membre, pin } });
+const EMAILS = { tom: "tom@example.com", julien: "julien@example.com" };
+async function connecter(membre = "tom") {
+  const credential = jetonGoogle({ sub: "sub-" + membre, email: EMAILS[membre] });
+  const r = await appel("POST", "connexion-google", { corps: { credential } });
   assert.equal(r.statusCode, 200, r.body);
   return lire(r).jeton;
 }
@@ -111,54 +112,35 @@ test("CORS : seule l'origine GitHub Pages est acceptée", async () => {
   const ok = await appel("OPTIONS", "recommandation");
   assert.equal(ok.statusCode, 204);
   assert.equal(ok.headers["Access-Control-Allow-Origin"], ORIGIN);
-  const ko = await appel("POST", "connexion-pin", { origin: "https://evil.example", corps: { membre: "tom", pin: "482915" } });
+  const credential = jetonGoogle({ sub: "sub-tom", email: "tom@example.com" });
+  const ko = await appel("POST", "connexion-google", { origin: "https://evil.example", corps: { credential } });
   assert.equal(ko.statusCode, 403);
 });
 
-test("/membres ne liste que les comptes actifs avec PIN, sans données sensibles", async () => {
-  const r = await appel("GET", "membres");
-  assert.deepEqual(lire(r), [{ id: "tom", prenom: "Tom" }, { id: "julien", prenom: "Julien" }]);
-});
-
-test("le hash PIN est salé et ne contient pas le PIN", async () => {
-  const a = await _interne.hacherPin("482915"), b = await _interne.hacherPin("482915");
-  assert.notEqual(a, b);
-  assert.ok(!a.includes("482915"));
-  assert.ok(await _interne.verifierPin("482915", a));
-  assert.ok(!(await _interne.verifierPin("482916", a)));
-});
-
-test("connexion PIN : succès, mauvais PIN, compte inactif, PIN trop court", async () => {
+test("connexion par PIN retirée : les anciennes routes n'existent plus", async () => {
+  // sans jeton : refus avant toute autre chose
+  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"]])
+    assert.equal((await appel(m, route, { corps: { membre: "tom", pin: "482915" } })).statusCode, 401, route);
+  // même connecté : route inconnue
   const jeton = await connecter();
-  assert.match(jeton, /^[\w-]+\.[\w-]+$/);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "tom", pin: "000000" } })).statusCode, 401);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "anne-marie", pin: "555123" } })).statusCode, 401);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "tom", pin: "1234" } })).statusCode, 400);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "inconnu", pin: "123456" } })).statusCode, 401);
+  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"]])
+    assert.equal((await appel(m, route, { jeton, corps: { pin: "804172" } })).statusCode, 404, route);
 });
 
-test("5 mauvais PIN bloquent le compte, même avec le bon PIN ensuite", async () => {
-  for (let i = 0; i < 5; i++)
-    assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "julien", pin: "111111" }, ip: "9.9.9." + i })).statusCode, 401);
-  const r = await appel("POST", "connexion-pin", { corps: { membre: "julien", pin: "736204" }, ip: "8.8.8.8" });
-  assert.equal(r.statusCode, 429);
-  assert.ok(lire(r).reessayerDansMinutes > 0);
-  // fin du blocage
-  tables.ACCES[JULIEN]["Bloqué jusqu'à"] = new Date(Date.now() - 1000).toISOString();
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "julien", pin: "736204" } })).statusCode, 200);
-});
-
-test("limite par IP : 20 échecs par heure toutes cibles confondues", async () => {
-  for (let i = 0; i < 20; i++) {
-    tables.ACCES[TOM]["Bloqué jusqu'à"] = null; tables.ACCES[TOM]["Échecs PIN"] = 0;
-    await appel("POST", "connexion-pin", { corps: { membre: "tom", pin: "000000" }, ip: "6.6.6.6" });
-  }
-  tables.ACCES[TOM]["Échecs PIN"] = 0;
-  delete tables.ACCES[TOM]["Bloqué jusqu'à"];
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "tom", pin: "482915" }, ip: "6.6.6.6" })).statusCode, 429);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "tom", pin: "482915" }, ip: "7.7.7.7" })).statusCode, 200);
+test("limite par IP : 20 connexions Google refusées par heure", async () => {
+  for (let i = 0; i < 20; i++)
+    await appel("POST", "connexion-google", { corps: { credential: jetonGoogle({ sub: "x" + i, email: "inconnu@example.com" }) }, ip: "6.6.6.6" });
+  const bon = () => ({ credential: jetonGoogle({ sub: "sub-tom", email: "tom@example.com" }) });
+  assert.equal((await appel("POST", "connexion-google", { corps: bon(), ip: "6.6.6.6" })).statusCode, 429);
+  assert.equal((await appel("POST", "connexion-google", { corps: bon(), ip: "7.7.7.7" })).statusCode, 200);
   // l'IP n'est pas stockée en clair
   assert.ok(Object.values(tables.COMPTEURS).every((c) => !c["Clé"].includes("6.6.6.6")));
+});
+
+test("Google : un compte désactivé est refusé", async () => {
+  const r = await appel("POST", "connexion-google", { corps: { credential: jetonGoogle({ sub: "sub-am", email: "am@example.com" }) } });
+  assert.equal(r.statusCode, 403);
+  assert.equal(tables.ACCES[ANNE]["Google sub"], undefined);
 });
 
 test("routes protégées : sans jeton, jeton falsifié, expiré, révoqué, compte désactivé", async () => {
@@ -180,7 +162,7 @@ test("routes protégées : sans jeton, jeton falsifié, expiré, révoqué, comp
 });
 
 test("recommandation : le membre vient de la session, pas du paramètre", async () => {
-  const jeton = await connecter("julien", "736204");
+  const jeton = await connecter("julien");
   const r = await appel("POST", "recommandation", { jeton, corps: { demande: "un film qui fait peur", membre: "Tom" } });
   assert.equal(r.statusCode, 200);
   assert.equal(r.body, "Je te propose Alien.");
@@ -188,7 +170,7 @@ test("recommandation : le membre vient de la session, pas du paramètre", async 
 });
 
 test("recommandation : validation de la demande et quotas", async () => {
-  const jeton = await connecter("julien", "736204");
+  const jeton = await connecter("julien");
   assert.equal((await appel("POST", "recommandation", { jeton, corps: { demande: "" } })).statusCode, 400);
   assert.equal((await appel("POST", "recommandation", { jeton, corps: { demande: "x".repeat(501) } })).statusCode, 400);
   for (let i = 0; i < 3; i++) assert.equal((await appel("POST", "recommandation", { jeton, corps: { demande: "comédie" } })).statusCode, 200);
@@ -229,17 +211,6 @@ test("Google : refus si non autorisé, non vérifié, mauvaise audience, expiré
   assert.equal(tables.ACCES[TOM]["Google sub"], undefined);
 });
 
-test("définir un PIN : soi-même, admin pour un autre, refus pour un non-admin, PIN trop simple", async () => {
-  const jt = await connecter();
-  assert.equal((await appel("POST", "definir-pin", { jeton: jt, corps: { pin: "123456" } })).statusCode, 400);
-  assert.equal((await appel("POST", "definir-pin", { jeton: jt, corps: { pin: "999999" } })).statusCode, 400);
-  assert.equal((await appel("POST", "definir-pin", { jeton: jt, corps: { membre: "julien", pin: "804172" } })).statusCode, 200);
-  assert.equal((await appel("POST", "connexion-pin", { corps: { membre: "julien", pin: "804172" } })).statusCode, 200);
-  const jj = await connecter("julien", "804172");
-  assert.equal((await appel("POST", "definir-pin", { jeton: jj, corps: { membre: "tom", pin: "804172" } })).statusCode, 403);
-  assert.equal((await appel("POST", "definir-pin", { jeton: jj, corps: { pin: "640281" } })).statusCode, 200);
-});
-
 test("échappement des formules Airtable", () => {
   assert.equal(_interne.chaineFormule('a"b\\c'), '"a\\"b\\\\c"');
 });
@@ -247,7 +218,7 @@ test("échappement des formules Airtable", () => {
 test("configuration manquante : erreur propre, pas de détail", async () => {
   const s = process.env.SESSION_SECRET;
   process.env.SESSION_SECRET = "court";
-  const r = await appel("GET", "membres");
+  const r = await appel("GET", "session");
   process.env.SESSION_SECRET = s;
   assert.equal(r.statusCode, 500);
   assert.equal(lire(r).erreur, "Passerelle mal configurée");

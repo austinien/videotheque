@@ -25,18 +25,8 @@
   <!-- Écran de connexion -->
   <section id="ecran-connexion" class="panneau" hidden>
     <h2>Connexion</h2>
-    <label for="profil">Qui es-tu ?</label>
-    <select id="profil"><option>Chargement...</option></select>
-
-    <label for="pin">Ton code PIN</label>
-    <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" pattern="[0-9]*" maxlength="12">
-
-    <button id="btn-pin">Se connecter</button>
-
-    <div id="bloc-google" hidden>
-      <div class="separateur">ou</div>
-      <div id="google"></div>
-    </div>
+    <p>Connecte-toi avec ton compte Google.</p>
+    <div id="google"></div>
     <div id="msg-connexion" class="message" role="alert"></div>
   </section>
 
@@ -66,19 +56,6 @@
 
     <details class="panneau">
       <summary>⚙️ Mon compte</summary>
-      <label for="nouveau-pin">Changer mon PIN (6 chiffres ou plus)</label>
-      <input id="nouveau-pin" type="password" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12">
-      <button id="btn-mon-pin" class="secondaire">Enregistrer mon PIN</button>
-
-      <div id="bloc-admin" hidden>
-        <label for="admin-membre">Définir le PIN d'un membre (son identifiant)</label>
-        <input id="admin-membre" list="liste-membres" autocomplete="off" placeholder="ex. julien">
-        <datalist id="liste-membres"></datalist>
-        <input id="admin-pin" type="password" placeholder="Nouveau PIN" inputmode="numeric" autocomplete="new-password" pattern="[0-9]*" maxlength="12" style="margin-top:8px">
-        <button id="btn-admin-pin" class="secondaire">Enregistrer ce PIN</button>
-      </div>
-      <div id="msg-compte" class="message" role="status"></div>
-
       <div class="boutons-bas">
         <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
         <button id="btn-deconnexion-partout" class="discret">Déconnecter tous mes appareils</button>

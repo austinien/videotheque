@@ -8,7 +8,6 @@ Object.assign(process.env, {
   AIRTABLE_BASE_ID: "appTEST",
   AIRTABLE_TOKEN: "patTEST",
   SESSION_SECRET: "s".repeat(40),
-  PIN_PEPPER: "p".repeat(40),
   OPENAI_API_KEY: "sk-test-secret",
   TMDB_TOKEN: "tmdb-test-secret",
   PHOTOS_QUOTA_JOUR: "3",

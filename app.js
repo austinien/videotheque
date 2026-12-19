@@ -7,7 +7,6 @@ const GOOGLE_CLIENT_ID = "954999876781-rqpp07n2mmjb1l65ri3f0sp9fpe6pvpk.apps.goo
 
 const $ = (id) => document.getElementById(id);
 const CLE_JETON = "videotheque.jeton";
-const CLE_PROFIL = "videotheque.profil";
 let membreConnecte = null;
 
 // ---------- Appels API ----------
@@ -19,7 +18,7 @@ async function api(chemin, { methode = "GET", corps } = {}) {
   const r = await fetch(API + chemin, { method: methode, headers, body: corps ? JSON.stringify(corps) : undefined });
   const type = r.headers.get("content-type") || "";
   const donnees = type.includes("json") ? await r.json() : await r.text();
-  if (r.status === 401 && jeton && chemin !== "/connexion-pin") {
+  if (r.status === 401 && jeton) {
     deconnecterLocalement("Ta session a expiré, reconnecte-toi.");
   }
   if (!r.ok) throw new Error((donnees && donnees.erreur) || "Erreur " + r.status);
@@ -35,7 +34,6 @@ function message(id, texte, ok = false) {
 function afficherConnexion() {
   $("ecran-app").hidden = true;
   $("ecran-connexion").hidden = false;
-  chargerProfils();
   initialiserGoogle();
 }
 
@@ -44,9 +42,7 @@ function afficherApp(membre) {
   $("ecran-connexion").hidden = true;
   $("ecran-app").hidden = false;
   $("bonjour").replaceChildren("Bonjour ", el("strong", { textContent: membre.prenom }), " 👋");
-  $("bloc-admin").hidden = !membre.admin;
   $("bloc-import").hidden = !membre.admin;
-  if (membre.admin) chargerMembresAdmin();
 }
 
 function deconnecterLocalement(texte) {
@@ -59,39 +55,9 @@ function deconnecterLocalement(texte) {
 
 function sessionOuverte(reponse) {
   localStorage.setItem(CLE_JETON, reponse.jeton);
-  localStorage.setItem(CLE_PROFIL, reponse.membre.id);
-  $("pin").value = "";
   message("msg-connexion", "");
   afficherApp(reponse.membre);
 }
-
-// ---------- Connexion PIN ----------
-async function chargerProfils() {
-  const select = $("profil");
-  try {
-    const membres = await api("/membres");
-    select.replaceChildren();
-    membres.forEach((m) => select.appendChild(new Option(m.prenom, m.id)));
-    const sauve = localStorage.getItem(CLE_PROFIL);
-    if (membres.some((m) => m.id === sauve)) select.value = sauve;
-  } catch (e) {
-    select.replaceChildren(new Option("Impossible de charger les profils", ""));
-  }
-}
-
-$("btn-pin").addEventListener("click", async () => {
-  const pin = $("pin").value.trim();
-  if (!/^\d{6,12}$/.test(pin)) return message("msg-connexion", "Le PIN fait au moins 6 chiffres.");
-  $("btn-pin").disabled = true;
-  try {
-    sessionOuverte(await api("/connexion-pin", { methode: "POST", corps: { membre: $("profil").value, pin } }));
-  } catch (e) {
-    message("msg-connexion", e.message);
-  } finally {
-    $("btn-pin").disabled = false;
-  }
-});
-$("pin").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btn-pin").click(); });
 
 // ---------- Connexion Google ----------
 let googlePret = false;
@@ -113,8 +79,8 @@ function initialiserGoogle() {
     });
     googlePret = true;
     dessinerBoutonGoogle();
-    $("bloc-google").hidden = false;
   };
+  s.onerror = () => message("msg-connexion", "Impossible de charger la connexion Google. Vérifie ta connexion internet puis recharge la page.");
   document.head.appendChild(s);
 }
 // Le bouton Google suit le thème (noir en sombre, contour en clair).
@@ -147,28 +113,6 @@ $("chercher").addEventListener("click", async () => {
 });
 
 // ---------- Compte ----------
-async function enregistrerPin(champ, membre) {
-  const pin = $(champ).value.trim();
-  if (!/^\d{6,12}$/.test(pin)) return message("msg-compte", "Le PIN doit faire 6 à 12 chiffres.");
-  try {
-    const r = await api("/definir-pin", { methode: "POST", corps: membre ? { pin, membre } : { pin } });
-    $(champ).value = "";
-    message("msg-compte", "PIN enregistré pour " + r.membre.prenom + ".", true);
-  } catch (e) {
-    message("msg-compte", e.message);
-  }
-}
-$("btn-mon-pin").addEventListener("click", () => enregistrerPin("nouveau-pin"));
-$("btn-admin-pin").addEventListener("click", () => enregistrerPin("admin-pin", $("admin-membre").value.trim().toLowerCase()));
-
-async function chargerMembresAdmin() {
-  // Suggestions : membres ayant déjà un PIN. Pour un nouveau membre, saisir l'identifiant de la table ACCES.
-  try {
-    const membres = await api("/membres");
-    $("liste-membres").replaceChildren(...membres.map((m) => new Option(m.prenom, m.id)));
-  } catch {}
-}
-
 $("btn-deconnexion").addEventListener("click", () => deconnecterLocalement(""));
 $("btn-deconnexion-partout").addEventListener("click", async () => {
   try {
