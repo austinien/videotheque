@@ -43,7 +43,7 @@ function afficherApp(membre) {
   membreConnecte = membre;
   $("ecran-connexion").hidden = true;
   $("ecran-app").hidden = false;
-  $("bonjour").textContent = "Connecté·e en tant que " + membre.prenom;
+  $("bonjour").replaceChildren("Bonjour ", el("strong", { textContent: membre.prenom }), " 👋");
   $("bloc-admin").hidden = !membre.admin;
   $("bloc-import").hidden = !membre.admin;
   if (membre.admin) chargerMembresAdmin();
@@ -111,12 +111,20 @@ function initialiserGoogle() {
         }
       },
     });
-    google.accounts.id.renderButton($("google"), { theme: "filled_black", size: "large", text: "continue_with", locale: "fr" });
-    $("bloc-google").hidden = false;
     googlePret = true;
+    dessinerBoutonGoogle();
+    $("bloc-google").hidden = false;
   };
   document.head.appendChild(s);
 }
+// Le bouton Google suit le thème (noir en sombre, contour en clair).
+function dessinerBoutonGoogle() {
+  if (!googlePret) return;
+  const sombre = window.themeVideotheque && window.themeVideotheque.effectif() === "sombre";
+  $("google").replaceChildren();
+  google.accounts.id.renderButton($("google"), { theme: sombre ? "filled_black" : "outline", size: "large", shape: "pill", text: "continue_with", locale: "fr" });
+}
+document.addEventListener("theme-change", dessinerBoutonGoogle);
 
 // ---------- Recommandation ----------
 $("chercher").addEventListener("click", async () => {
