@@ -542,8 +542,14 @@ const FF = {
   titre: "Titre", titreOriginal: "Titre original", annee: "Année", affiche: "Affiche", synopsis: "Synopsis",
   duree: "Durée", genres: "Genres", realisateurs: "Réalisateurs", acteurs: "Acteurs principaux",
   noteTmdb: "Note TMDb /10", tags: "Tags / ambiance", idTmdb: "ID TMDb", exemplaires: "EXEMPLAIRES",
-  resumeIa: "Résumé IA", aVerifier: "À vérifier", aEnrichir: "À enrichir",
+  resumeIa: "Résumé IA", aVerifier: "À vérifier", aEnrichir: "À enrichir", type: "Type",
 };
+// Valeurs du champ Type (sélection unique) ; vide = Film (films créés avant les séries).
+const TYPE_SERIE = "Série";
+const TYPE_FILM = "Film";
+const MEDIAS = ["film", "serie"];
+// Les ID TMDb des films et des séries sont deux numérotations distinctes : la clé inclut le type.
+const cleMedia = (media, id) => `${media}:${id}`;
 const FE = {
   nom: "Exemplaire", film: "Film", support: "Support", edition: "Édition", coffret: "Coffret",
   steelbook: "Steelbook", emplacement: "Emplacement", notes: "Notes",
@@ -706,16 +712,25 @@ async function filmsDesPersonnes(personnes, titres) {
   return out;
 }
 
-async function candidatsTmdb(titre, annee, { titreOriginal = null, personnes = [] } = {}) {
+// Une série TMDb, présentée avec les mêmes noms de champs qu'un film.
+const commeFilm = (t) => ({ ...t, title: t.name, original_title: t.original_name, release_date: t.first_air_date });
+
+async function candidatsTmdb(titre, annee, { titreOriginal = null, personnes = [], media = "film" } = {}) {
   const titres = [titre, titreOriginal].filter(Boolean);
-  const chercherFilms = (q, p) => tmdb("search/movie", { query: q, language: "fr-FR", include_adult: "false", ...p });
+  const chercherFilms =
+    media === "serie"
+      ? async (q, p) => {
+          const r = await tmdb("search/tv", { query: q, language: "fr-FR", include_adult: "false", ...(p.year ? { first_air_date_year: p.year } : {}) });
+          return r && { ...r, results: (r.results || []).map(commeFilm) };
+        }
+      : (q, p) => tmdb("search/movie", { query: q, language: "fr-FR", include_adult: "false", ...p });
   const trouves = new Map();
   for (const q of titres) {
     let res = annee ? await chercherFilms(q, { year: annee }) : null;
     if (!res || !res.results || !res.results.length) res = await chercherFilms(q, {});
     for (const f of ((res && res.results) || []).slice(0, 10)) if (!trouves.has(f.id)) trouves.set(f.id, f);
   }
-  const parPersonne = personnes.length ? await filmsDesPersonnes(personnes, titres) : new Map();
+  const parPersonne = personnes.length && media === "film" ? await filmsDesPersonnes(personnes, titres) : new Map();
   for (const [id, f] of parPersonne) if (!trouves.has(id)) trouves.set(id, f);
 
   const liste = [...trouves.values()]
@@ -770,18 +785,23 @@ async function chercherTout(table, formule, champs) {
 
 const ouFormule = (conds) => (conds.length === 1 ? conds[0] : `OR(${conds.join(",")})`);
 
-// Renvoie Map(tmdbId → { filmId, titre, exemplaires: [{id, support, coffret}] }).
-async function existantsParTmdb(ids) {
-  const uniques = [...new Set(ids.filter((x) => Number.isInteger(x) && x > 0))];
+// refs : [{ media, id }]. Renvoie Map(cleMedia → { filmId, titre, exemplaires: [{id, support, coffret}] }).
+async function existantsParTmdb(refs) {
+  const vus = new Map();
+  for (const r of refs) if (MEDIAS.includes(r.media) && Number.isInteger(r.id) && r.id > 0) vus.set(cleMedia(r.media, r.id), r);
+  const uniques = [...vus.values()];
   const res = new Map();
-  for (let i = 0; i < uniques.length; i += 40) {
-    const lot = uniques.slice(i, i + 40);
+  for (let i = 0; i < uniques.length; i += 30) {
+    const lot = uniques.slice(i, i + 30);
     const films = await chercherTout(
       TABLE_FILMS,
-      ouFormule(lot.map((id) => `{${FF.idTmdb}}=${id}`)),
-      [FF.titre, FF.idTmdb, FF.exemplaires]
+      ouFormule(lot.map((r) => `AND({${FF.idTmdb}}=${r.id},{${FF.type}}${r.media === "serie" ? "=" : "!="}${chaineFormule(TYPE_SERIE)})`)),
+      [FF.titre, FF.idTmdb, FF.exemplaires, FF.type]
     );
-    for (const f of films) res.set(Number(f.fields[FF.idTmdb]), { filmId: f.id, titre: f.fields[FF.titre], exIds: f.fields[FF.exemplaires] || [], exemplaires: [] });
+    for (const f of films) {
+      const media = f.fields[FF.type] === TYPE_SERIE ? "serie" : "film";
+      res.set(cleMedia(media, Number(f.fields[FF.idTmdb])), { filmId: f.id, titre: f.fields[FF.titre], exIds: f.fields[FF.exemplaires] || [], exemplaires: [] });
+    }
   }
   const exIds = [...res.values()].flatMap((v) => v.exIds);
   const exParId = new Map();
@@ -847,22 +867,22 @@ async function analyserPhoto(session, corps) {
       confianceLecture: o.confiance,
       candidats: [],
     };
-    if (o.type !== "film" || !titre) return base;
-    base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes });
+    if (!MEDIAS.includes(o.type) || !titre) return base;
+    base.media = o.type;
+    base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes, media: o.type });
     return base;
   });
 
-  const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => c.tmdbId)));
+  const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => ({ media: e.media, id: c.tmdbId }))));
   for (const e of elements) {
     for (const c of e.candidats) {
-      const ex = existants.get(c.tmdbId);
+      const ex = existants.get(cleMedia(e.media, c.tmdbId));
       c.dejaDansLaBase = ex ? { filmId: ex.filmId, supports: ex.exemplaires.map((x) => x.support).filter(Boolean), exemplaires: ex.exemplaires.length } : null;
     }
     const meilleur = e.candidats[0];
     const ecart = e.candidats[1] ? meilleur.score - e.candidats[1].score : 1;
     e.statut =
-      e.type === "serie" ? "serie"
-      : e.type !== "film" ? "a_identifier"
+      !MEDIAS.includes(e.type) ? "a_identifier"
       : !meilleur ? "introuvable"
       : (meilleur.similarite >= 0.8 || meilleur.personneConfirmee) && ecart >= 0.15 && e.confianceLecture !== "basse" && e.support ? "sur"
       : "a_verifier";
@@ -888,14 +908,15 @@ const SCHEMA_TAGS = {
   },
 };
 
-async function tagsEtResume(d) {
-  const texte = `Analyse le film suivant à partir de son titre, synopsis, genres et durée.
+async function tagsEtResume(d, media = "film") {
+  const quoi = media === "serie" ? "la série" : "le film";
+  const texte = `Analyse ${quoi} suivant${media === "serie" ? "e" : ""} à partir de son titre, synopsis, genres et durée.
 Choisis uniquement les tags pertinents (3 à 6) dans la liste autorisée.
-Écris un résumé de 2 phrases maximum, court, naturel, sans spoiler, qui permet de comprendre rapidement le type de film.
+Écris un résumé de 2 phrases maximum, court, naturel, sans spoiler, qui permet de comprendre rapidement le genre d'œuvre.
 Titre : ${d.title} (${anneeDe(d.release_date) || "?"})
 Synopsis : ${(d.overview || "").slice(0, 1500)}
 Genres : ${(d.genres || []).map((g) => g.name).join(", ")}
-Durée : ${d.runtime || "?"} min`;
+Durée : ${d.runtime || "?"} min${media === "serie" ? " par épisode" : ""}`;
   const { resultat } = await openaiJson(env("OPENAI_MODELE_TEXTE", "gpt-6-luna"), [{ type: "input_text", text: texte }], "tags_resume", SCHEMA_TAGS, 400);
   return {
     tags: [...new Set((resultat.tags || []).filter((t) => TAGS.includes(t)))].slice(0, 6),
@@ -909,9 +930,12 @@ function validerElement(e) {
   const tmdbId = Number(e.tmdbId);
   if (!Number.isInteger(tmdbId) || tmdbId <= 0) throw new HttpError(400, "ID TMDb invalide");
   if (!SUPPORTS.includes(e.support)) throw new HttpError(400, "Support invalide");
+  const media = e.media === undefined ? "film" : e.media;
+  if (!MEDIAS.includes(media)) throw new HttpError(400, "Type invalide");
   const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
   return {
     tmdbId,
+    media,
     support: e.support,
     coffret: texte(e.coffret, 200),
     edition: texte(e.edition, 200),
@@ -928,7 +952,7 @@ async function importer(session, corps) {
   const elements = corps.elements.map(validerElement);
   if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
 
-  const existants = await existantsParTmdb(elements.map((e) => e.tmdbId));
+  const existants = await existantsParTmdb(elements.map((e) => ({ media: e.media, id: e.tmdbId })));
   const details = new Map();
   const resultats = [];
   const jour = new Date().toISOString().slice(0, 10);
@@ -936,23 +960,35 @@ async function importer(session, corps) {
   // Séquentiel : un même film peut revenir plusieurs fois dans le lot.
   for (const e of elements) {
     try {
-      let film = existants.get(e.tmdbId);
+      const cle = cleMedia(e.media, e.tmdbId);
+      let film = existants.get(cle);
       if (film && !e.doublon && film.exemplaires.some((x) => x.support === e.support)) {
         resultats.push({ tmdbId: e.tmdbId, statut: "doublon", titre: film.titre, message: `Déjà présent en ${e.support}` });
         continue;
       }
       let filmCree = false;
       if (!film) {
-        let d = details.get(e.tmdbId);
+        let d = details.get(cle);
         if (!d) {
-          d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
-          if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
-          details.set(e.tmdbId, d);
+          if (e.media === "serie") {
+            const t = await tmdb(`tv/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
+            if (!t) throw new HttpError(404, "Série introuvable sur TMDb");
+            d = {
+              ...commeFilm(t),
+              runtime: (t.episode_run_time || [])[0] || null,
+              // pas de « réalisateur » pour une série : on garde les créateurs
+              credits: { cast: (t.credits && t.credits.cast) || [], crew: (t.created_by || []).map((c) => ({ job: "Director", name: c.name })) },
+            };
+          } else {
+            d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
+            if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
+          }
+          details.set(cle, d);
         }
         let ia = null;
         if (env("OPENAI_API_KEY")) {
           try {
-            ia = await tagsEtResume(d);
+            ia = await tagsEtResume(d, e.media);
           } catch (err) {
             console.error("Tags IA :", err.message);
           }
@@ -973,11 +1009,12 @@ async function importer(session, corps) {
           [FF.resumeIa]: ia ? ia.resume : undefined,
           [FF.aEnrichir]: false,
           [FF.aVerifier]: false,
+          [FF.type]: e.media === "serie" ? TYPE_SERIE : TYPE_FILM,
         };
         for (const k of Object.keys(champs)) if (champs[k] === undefined || champs[k] === null) delete champs[k];
         const rec = await creer(TABLE_FILMS, champs);
         film = { filmId: rec.id, titre: d.title, exemplaires: [] };
-        existants.set(e.tmdbId, film);
+        existants.set(cle, film);
         filmCree = true;
       }
       const nom = `${film.titre} — ${e.support}${e.coffret ? ` (${e.coffret})` : ""}`;
@@ -992,7 +1029,7 @@ async function importer(session, corps) {
         [FE.notes]: `Importé depuis une photo le ${jour}`,
       });
       film.exemplaires.push({ id: ex.id, support: e.support, coffret: e.coffret });
-      resultats.push({ tmdbId: e.tmdbId, statut: filmCree ? "film_et_exemplaire" : "exemplaire", titre: film.titre, filmId: film.filmId, exemplaireId: ex.id });
+      resultats.push({ tmdbId: e.tmdbId, media: e.media, statut: filmCree ? "film_et_exemplaire" : "exemplaire", titre: film.titre, filmId: film.filmId, exemplaireId: ex.id });
     } catch (err) {
       if (!(err instanceof HttpError)) console.error("Import", e.tmdbId, err.message);
       resultats.push({ tmdbId: e.tmdbId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" });

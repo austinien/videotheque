@@ -19,7 +19,8 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, boîtiers coupés au bord ignorés, mentions « Version longue », « Édition spéciale » reprises dans Édition.
 - À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
 - Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
-- Séries : signalées mais pas importées pour l'instant (FILMS n'a pas de type de contenu).
+- Séries : cherchées dans TMDb « séries » (numérotation distincte des films), importées dans FILMS avec **Type = Série** ; Réalisateurs = créateurs de la série, Durée = durée d'un épisode, volumes / intégrale dans Édition de l'exemplaire. Le champ Type vide vaut Film (fiches antérieures). Les doublons sont détectés sur le couple (Type, ID TMDb).
+- Le scénario Make de recommandation lit toute la table FILMS : les séries peuvent donc être proposées. À filtrer plus tard (`{Type}!="Série"`) si ce n'est pas souhaité.
 
 ## Coûts
 

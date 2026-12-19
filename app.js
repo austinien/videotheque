@@ -185,7 +185,6 @@ const STATUTS = {
   a_verifier: ["À vérifier", "alerte"],
   introuvable: ["Introuvable sur TMDb", "alerte"],
   a_identifier: ["Coffret ou titre à identifier", "alerte"],
-  serie: ["Série : pas encore gérée", ""],
 };
 let lignesImport = [];
 
@@ -215,7 +214,7 @@ function choixCourant(ligne) {
 }
 
 function dejaDansLaListe(ligne) {
-  return lignesImport.some((l) => l !== ligne && l.importer && l.choix === ligne.choix && l.support === ligne.support && lignesImport.indexOf(l) < lignesImport.indexOf(ligne));
+  return lignesImport.some((l) => l !== ligne && l.importer && l.choix === ligne.choix && l.element.media === ligne.element.media && l.support === ligne.support && lignesImport.indexOf(l) < lignesImport.indexOf(ligne));
 }
 
 function dessinerCartes() {
@@ -224,11 +223,12 @@ function dessinerCartes() {
     const c = choixCourant(ligne);
     const [libelle, classe] = STATUTS[e.statut] || ["?", ""];
     const badges = [el("span", { class: "badge " + classe, textContent: libelle })];
+    if (e.media === "serie") badges.push(el("span", { class: "badge", textContent: "Série" }));
     if (c && c.dejaDansLaBase) {
       const sup = c.dejaDansLaBase.supports.join(", ") || "sans exemplaire";
       const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
       badges.push(el("span", { class: "badge " + (doublon ? "alerte" : ""), textContent: "Déjà dans la base (" + sup + ")" }));
-    } else if (c) badges.push(el("span", { class: "badge ok", textContent: "Nouveau film" }));
+    } else if (c) badges.push(el("span", { class: "badge ok", textContent: e.media === "serie" ? "Nouvelle série" : "Nouveau film" }));
     if (c && ligne.supportSuppose) badges.push(el("span", { class: "badge alerte", textContent: "Support supposé, vérifie" }));
     if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
     if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
@@ -278,7 +278,7 @@ function ajouterResultat(r, photo) {
   const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
   for (const e of r.elements) {
     const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, importer: false };
-    ligne.importer = e.type === "film" && !!e.choix && !e.doublonProbable;
+    ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable;
     lignesImport.push(ligne);
     // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
     if (dejaDansLaListe(ligne)) ligne.importer = false;
@@ -333,7 +333,7 @@ $("btn-importer").addEventListener("click", async () => {
         methode: "POST",
         corps: {
           elements: lot.map((l) => ({
-            tmdbId: l.choix, support: l.support, steelbook: l.steelbook,
+            tmdbId: l.choix, media: l.element.media, support: l.support, steelbook: l.steelbook,
             coffret: l.element.coffret || undefined, edition: l.element.edition || undefined, emplacement: emplacement || undefined,
             doublon: l.confirmerDoublon === true,
           })),
@@ -342,7 +342,7 @@ $("btn-importer").addEventListener("click", async () => {
       r.resultats.forEach((res, k) => {
         const l = lot[k];
         const ok = res.statut === "film_et_exemplaire" || res.statut === "exemplaire";
-        l.resultat = { ok, texte: ok ? (res.statut === "exemplaire" ? "Exemplaire ajouté" : "Film et exemplaire ajoutés") : res.message || "Erreur" };
+        l.resultat = { ok, texte: ok ? (res.statut === "exemplaire" ? "Exemplaire ajouté" : (l.element.media === "serie" ? "Série" : "Film") + " et exemplaire ajoutés") : res.message || "Erreur" };
         if (ok) l.importer = false;
         // Un doublon refusé : un 2e clic sur Importer le confirmera.
         if (res.statut === "doublon") { l.confirmerDoublon = true; l.resultat.texte += " · recoche et réimporte si c'est un 2e exemplaire"; l.importer = false; }
