@@ -221,6 +221,7 @@ function dessinerCartes() {
       const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
       badges.push(el("span", { class: "badge " + (doublon ? "alerte" : ""), textContent: "Déjà dans la base (" + sup + ")" }));
     } else if (c) badges.push(el("span", { class: "badge ok", textContent: "Nouveau film" }));
+    if (c && ligne.supportSuppose) badges.push(el("span", { class: "badge alerte", textContent: "Support supposé, vérifie" }));
     if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
     if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
 
@@ -236,7 +237,7 @@ function dessinerCartes() {
       const support = el("select", { "aria-label": "Support" },
         el("option", { value: "", textContent: "Support ?" }), ...SUPPORTS.map((s) => el("option", { value: s, textContent: s })));
       support.value = ligne.support || "";
-      support.addEventListener("change", () => { ligne.support = support.value || null; dessinerCartes(); });
+      support.addEventListener("change", () => { ligne.support = support.value || null; ligne.supportSuppose = false; dessinerCartes(); });
       const coche = el("input", { type: "checkbox", checked: ligne.importer, id: "imp-" + ligne.n });
       coche.addEventListener("change", () => { ligne.importer = coche.checked; dessinerCartes(); });
       const steel = el("input", { type: "checkbox", checked: ligne.steelbook, id: "steel-" + ligne.n });
@@ -267,8 +268,12 @@ $("photo").addEventListener("change", async () => {
   try {
     const image = await preparerPhoto(fichier);
     const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
+    // Support non lu : on propose le support le plus fréquent de la photo, signalé « supposé ».
+    const freq = {};
+    r.elements.forEach((e) => { if (e.support) freq[e.support] = (freq[e.support] || 0) + 1; });
+    const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
     for (const e of r.elements) {
-      const ligne = { n: ++compteurLignes, element: e, choix: e.choix, support: e.support, steelbook: e.steelbook, importer: false };
+      const ligne = { n: ++compteurLignes, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, importer: false };
       ligne.importer = e.type === "film" && !!e.choix && !e.doublonProbable;
       lignesImport.push(ligne);
       if (dejaDansLaListe(ligne)) ligne.importer = false;

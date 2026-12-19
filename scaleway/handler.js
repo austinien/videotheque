@@ -626,7 +626,8 @@ Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de ha
 - type : film ; serie pour une série TV ou un dessin animé à épisodes (même en film d'animation) ; coffret si le boîtier contient plusieurs films que tu ne peux pas nommer un par un.
   Une série en plusieurs volumes (« 01 » à « 08 », « vol. 5 à 8 », plusieurs coffrets « saison ») ne compte qu'une fois, volumes indiqués dans edition.
   Si un boîtier ou un coffret liste clairement plusieurs films (compilation « Volume 7 » avec 4 titres, coffret « 3 DVD », « 4 DVD »), liste chaque film séparément avec le nom du coffret dans coffret.
-- support : "UHD Blu-ray" (bandeau noir, logo 4K Ultra HD), "Blu-ray 3D" (logo 3D), "Blu-ray" (bandeau ou boîtier bleu, logo Blu-ray Disc), "DVD" (logo DVD Video). "inconnu" si tu hésites.
+- support : "UHD Blu-ray" (bandeau noir, logo 4K Ultra HD), "Blu-ray 3D" (logo 3D), "Blu-ray" (bandeau ou boîtier bleu, logo Blu-ray Disc), "DVD" (logo DVD Video).
+  Si le logo n'est pas visible sur ce boîtier, déduis-le de sa hauteur et de son épaisseur comparées aux boîtiers voisins dont le support est lisible (un boîtier DVD est plus haut qu'un Blu-ray). "inconnu" seulement si rien ne permet de trancher.
 - edition : mentions comme « Version longue », « Édition spéciale », « Version non censurée », « 2 DVD », volumes d'une série ; sinon null.
 - steelbook : true seulement pour un boîtier métallique.
 - confiance : haute si le titre est net et sans ambiguïté, basse si tu devines.
