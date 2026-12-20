@@ -177,17 +177,31 @@ $("chercher").addEventListener("click", async () => {
 })();
 
 // Réponse JSON { intro, films: [...] } ; l'ancien moteur Make renvoie du texte brut.
+const RECO_PAR_PAGE = 3;
+// Synopsis replié sur 4 lignes, « Lire la suite » s'il dépasse.
+function blocResume(texte) {
+  const p = el("p", { class: "reco-resume replie", textContent: texte });
+  const lien = el("button", { type: "button", class: "lien-suite", textContent: "Lire la suite", hidden: true });
+  lien.addEventListener("click", () => {
+    const replie = p.classList.toggle("replie");
+    lien.textContent = replie ? "Lire la suite" : "Réduire";
+  });
+  // La hauteur n'est connue qu'une fois la carte affichée.
+  requestAnimationFrame(() => { if (p.scrollHeight > p.clientHeight + 2) lien.hidden = false; });
+  return el("div", {}, p, lien);
+}
 function afficherRecommandation(r) {
   const zone = $("resultat");
   if (typeof r === "string") { zone.className = ""; zone.textContent = r; return; }
   zone.className = "reco";
   const enfants = [];
   if (r.intro) enfants.push(el("p", { class: "reco-intro", textContent: r.intro }));
+  const cartes = [];
   for (const f of r.films || []) {
     const infos = [f.annee, f.duree ? f.duree + " min" : null, f.serie ? "Série" : null].filter(Boolean).join(" · ");
     const badges = (f.genres || []).map((g) => el("span", { class: "badge", textContent: g }));
     const img = f.affiche ? el("img", { alt: "Affiche de " + f.titre, src: f.affiche, loading: "lazy" }) : el("div", { class: "sans-affiche", textContent: "🎬" });
-    enfants.push(el("div", { class: "carte carte-reco" }, img,
+    cartes.push(el("div", { class: "carte carte-reco" }, img,
       el("div", { class: "corps" },
         el("div", { class: "reco-titre", textContent: f.titre }),
         infos ? el("div", { class: "lu", textContent: infos }) : null,
@@ -195,9 +209,29 @@ function afficherRecommandation(r) {
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         ligneNotes(f),
         el("div", {}, ...badges),
-        el("p", { class: "reco-raison", textContent: f.raison }),
+        f.resume ? blocResume(f.resume) : null,
+        f.raison ? el("p", { class: "reco-raison" }, el("strong", { textContent: "Pourquoi : " }), f.raison) : null,
         blocFamille(f),
         f.id ? blocAvis(f) : null)));
+  }
+  // 3 cartes d'abord, puis 3 de plus à chaque clic sur « Afficher plus ».
+  cartes.forEach((c, i) => { c.hidden = i >= RECO_PAR_PAGE; });
+  enfants.push(...cartes);
+  if (cartes.length > RECO_PAR_PAGE) {
+    const plus = el("button", { type: "button", class: "secondaire", id: "btn-reco-plus" });
+    const majBouton = () => {
+      const restants = cartes.filter((c) => c.hidden).length;
+      plus.textContent = "Afficher plus (" + restants + ")";
+      plus.hidden = restants === 0;
+    };
+    plus.addEventListener("click", () => {
+      const caches = cartes.filter((c) => c.hidden).slice(0, RECO_PAR_PAGE);
+      caches.forEach((c) => { c.hidden = false; });
+      majBouton();
+      if (caches[0]) caches[0].scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    majBouton();
+    enfants.push(plus);
   }
   if (!enfants.length) enfants.push(el("p", { textContent: "Je n'ai rien trouvé qui corresponde, essaie autrement 🙂" }));
   zone.replaceChildren(...enfants);

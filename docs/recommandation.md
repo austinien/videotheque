@@ -20,7 +20,7 @@ La fonction Scaleway fait maintenant la recommandation elle-même (elle a déjà
 3. si la demande nomme un genre (« action », « des comédies », « SF », « polar »), seuls les films de ce genre sont proposés à l'IA ; « pas d'horreur » / « sans drame » les retire ;
 4. OpenAI renvoie un JSON (identifiants + une phrase par film) ; les identifiants inconnus sont ignorés ;
 5. la fonction ajoute affiche, réalisateur, 4 acteurs principaux, genres, « Déjà vu » ;
-6. l'interface affiche des cartes.
+6. l'interface affiche des cartes : jusqu'à 9 films classés, 3 d'abord puis 3 de plus à chaque « Afficher plus ». Chaque carte montre l'histoire (Synopsis TMDb replié sur 4 lignes avec « Lire la suite », sinon Résumé IA) puis « Pourquoi : » (la phrase de l'IA, concrète, sans formules creuses).
 
 Le scénario Make **n'est pas modifié** et reste disponible : variable `RECO_MOTEUR=make` sur Scaleway pour y revenir.
 
