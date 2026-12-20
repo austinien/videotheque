@@ -75,7 +75,23 @@ const G_ACTION = ID("gaction"), G_THRILLER = ID("gthriller"), G_HORREUR = ID("gh
 const HEAT = ID("heat"), MADMAX = ID("madmax"), CRASH = ID("crash"), RING = ID("ring"), AMOUR = ID("amour"), BROUILLON = ID("brouillon");
 const PACINO = ID("pacino"), DENIRO = ID("deniro"), MANN = ID("mann"), HARDY = ID("hardy");
 
+
+// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
+const fetchUnitaire = globalThis.fetch;
+globalThis.fetch = async (input, opts = {}) => {
+  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
+  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
+  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
+  const records = [];
+  for (const r of corps.records) {
+    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
+    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
+  }
+  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
+};
+
 beforeEach(async () => {
+  _interne.viderCache();
   appelsOpenAI = [];
   appelsMake = [];
   delete process.env.RECO_MOTEUR;
@@ -340,4 +356,29 @@ test("notes IMDb : quota OMDb atteint, on s'arrête proprement", async () => {
   assert.match(b.arret, /Quota OMDb/);
   assert.equal(tables.FILMS[HEAT]["Notes MAJ le"], undefined); // sera repris demain
   assert.ok(b.restants > 0);
+});
+
+test("acteurs et réalisateurs en texte, table PERSONNES supprimée", async () => {
+  // Ce que fait Airtable quand on supprime PERSONNES : les liens deviennent du texte « A, B ».
+  delete tables.PERSONNES;
+  tables.FILMS[HEAT]["Acteurs principaux"] = "Al Pacino, Robert De Niro, Val Kilmer, Jon Voight, Tom Sizemore";
+  tables.FILMS[HEAT]["Réalisateurs"] = "Michael Mann";
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
+  const r = await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
+  assert.equal(r.statusCode, 200);
+  const f = lire(r).films[0];
+  assert.deepEqual(f.acteurs, ["Al Pacino", "Robert De Niro", "Val Kilmer", "Jon Voight"]);
+  assert.deepEqual(f.realisateurs, ["Michael Mann"]);
+});
+
+test("catalogue gardé en cache entre deux recommandations", async () => {
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
+  await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
+  const avant = _interne.appelsAirtable();
+  await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
+  const second = _interne.appelsAirtable() - avant;
+  _interne.viderCache();
+  const avant2 = _interne.appelsAirtable();
+  await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
+  assert.ok(second <= _interne.appelsAirtable() - avant2 - 3, `cache : ${second} appels au lieu de ${_interne.appelsAirtable() - avant2}`);
 });

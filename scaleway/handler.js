@@ -159,8 +159,13 @@ function lireCorps(event, max = 4096) {
 }
 
 // ---------- Airtable ----------
-async function airtable(method, chemin, corps) {
-  const url = `https://api.airtable.com/v0/${encodeURIComponent(env("AIRTABLE_BASE_ID"))}/${chemin}`;
+// Offre gratuite : 1 000 appels API par mois pour tout l'espace de travail. Chaque appel compte :
+// on regroupe les créations par 10 (maximum d'Airtable) et on garde quelques lectures en cache.
+// `base` : base des films par défaut ; la CDthèque a sa propre base (AIRTABLE_BASE_MUSIQUE).
+let appelsAirtable = 0; // compteur pour les tests et les journaux
+async function airtable(method, chemin, corps, base = env("AIRTABLE_BASE_ID")) {
+  appelsAirtable++;
+  const url = `https://api.airtable.com/v0/${encodeURIComponent(base)}/${chemin}`;
   const r = await fetch(url, {
     method,
     headers: { Authorization: `Bearer ${env("AIRTABLE_TOKEN")}`, "Content-Type": "application/json" },
@@ -169,6 +174,7 @@ async function airtable(method, chemin, corps) {
   });
   if (!r.ok) {
     console.error("Airtable", method, chemin.split("?")[0], r.status);
+    if (r.status === 429) throw new HttpError(503, "Airtable : limite d'appels atteinte, réessaie plus tard");
     throw new Error("Airtable " + r.status);
   }
   return r.json();
@@ -179,20 +185,50 @@ function chaineFormule(v) {
   return '"' + String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
-async function chercher(table, formule, max = 1) {
+async function chercher(table, formule, max = 1, base) {
   const q = new URLSearchParams({ filterByFormula: formule, maxRecords: String(max) });
-  const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
+  const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`, undefined, base);
   return data.records || [];
 }
 
-async function modifier(table, id, fields) {
-  return airtable("PATCH", `${encodeURIComponent(table)}/${encodeURIComponent(id)}`, { fields, typecast: true });
+async function modifier(table, id, fields, base) {
+  return airtable("PATCH", `${encodeURIComponent(table)}/${encodeURIComponent(id)}`, { fields, typecast: true }, base);
 }
 
-async function creer(table, fields) {
-  return airtable("POST", encodeURIComponent(table), { fields, typecast: true });
+async function creer(table, fields, base) {
+  return airtable("POST", encodeURIComponent(table), { fields, typecast: true }, base);
 }
 
+// Crée plusieurs enregistrements, 10 par appel (au lieu d'un appel chacun). Renvoie les enregistrements dans l'ordre.
+async function creerLot(table, listeFields, base) {
+  const out = [];
+  for (let i = 0; i < listeFields.length; i += 10) {
+    const data = await airtable("POST", encodeURIComponent(table), { records: listeFields.slice(i, i + 10).map((fields) => ({ fields })), typecast: true }, base);
+    out.push(...(data.records || []));
+  }
+  return out;
+}
+
+// Modifie plusieurs enregistrements, 10 par appel. maj : [{ id, fields }].
+async function modifierLot(table, maj, base) {
+  for (let i = 0; i < maj.length; i += 10)
+    await airtable("PATCH", encodeURIComponent(table), { records: maj.slice(i, i + 10), typecast: true }, base);
+}
+
+// Petit cache en mémoire (il ne vit que tant que la fonction reste chaude) : clé → { valeur, expire }.
+const cache = new Map();
+async function enCache(cle, dureeMs, calcul) {
+  const c = cache.get(cle);
+  if (c && c.expire > Date.now()) return c.valeur;
+  const valeur = await calcul();
+  cache.set(cle, { valeur, expire: Date.now() + dureeMs });
+  return valeur;
+}
+const oublier = (prefixe) => { for (const k of [...cache.keys()]) if (k.startsWith(prefixe)) cache.delete(k); };
+
+// Valeur d'un champ Acteurs / Réalisateurs : texte « A, B » (nouveau format) ou liste (ancien lien PERSONNES).
+const nomsPersonnes = (v) =>
+  Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : [];
 const texteChamp = (v) => (Array.isArray(v) ? String(v[0] ?? "") : v == null ? "" : String(v));
 
 function profilPublic(rec) {
@@ -262,9 +298,11 @@ async function verifierSession(authorization) {
   }
   if (!p.exp || p.exp < Date.now() / 1000) throw new HttpError(401, "Session expirée");
   if (typeof p.r !== "string" || !/^rec[A-Za-z0-9]{14}$/.test(p.r)) throw new HttpError(401, "Session invalide");
+  // Fiche ACCES gardée 60 s en cache : un écran qui enchaîne plusieurs appels n'en coûte qu'un.
+  // « Déconnecter tous mes appareils » vide ce cache ; une autre instance peut garder l'ancienne fiche au plus 60 s.
   let acces;
   try {
-    acces = await airtable("GET", `${encodeURIComponent(TABLE_ACCES)}/${p.r}`);
+    acces = await enCache(`acces:${p.r}`, 60000, () => airtable("GET", `${encodeURIComponent(TABLE_ACCES)}/${p.r}`));
   } catch (e) {
     if (String(e.message).includes("404")) throw new HttpError(401, "Session invalide");
     throw e;
@@ -279,6 +317,7 @@ async function deconnexion(session, corps) {
   // { partout: true } révoque toutes les sessions du membre sur tous les appareils.
   if (corps.partout === true) {
     await modifier(TABLE_ACCES, session.acces.id, { [F.version]: Number(session.acces.fields[F.version] || 0) + 1 });
+    oublier(`acces:${session.acces.id}`);
   }
   return { ok: true };
 }
@@ -492,9 +531,10 @@ const SCHEMA_RECO = {
 async function recommanderInterne(session, demande) {
   const prenom = texteChamp(session.acces.fields[F.prenom]);
   const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
+  // Catalogue et genres gardés 5 min en cache (vidé par un import) ; les avis sont toujours relus.
   const [films, genres, avis] = await Promise.all([
-    chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue()),
-    chercherTout(TABLE_GENRES, "", ["Genre"]),
+    enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue())),
+    enCache("films:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"])),
     chercherTout(TABLE_AVIS, "", Object.values(FA)),
   ]);
   const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
@@ -557,12 +597,21 @@ ${catalogue}`;
     const a = (d.fields[FF.affiche] || [])[0];
     return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
   }));
-  const acteursDe = (f) => (f.fields[FF.acteurs] || []).slice(0, 4);
-  const realDe = (f) => (f.fields[FF.realisateurs] || []).slice(0, 2);
-  const idsPersonnes = [...new Set(choix.flatMap((c) => [...acteursDe(parId.get(c.id)), ...realDe(parId.get(c.id))]))];
-  const personnes = idsPersonnes.length ? await chercherParIds(TABLE_PERSONNES, idsPersonnes, ["Nom"]) : [];
-  const nomPersonne = new Map(personnes.map((p) => [p.id, texteChamp(p.fields.Nom)]));
-  const noms = (ids) => ids.map((id) => nomPersonne.get(id)).filter(Boolean);
+  // Acteurs et réalisateurs : texte « Nom 1, Nom 2 » depuis la suppression de la table PERSONNES.
+  // Les anciennes fiches liées à PERSONNES (identifiants rec…) sont encore lues tant que la table existe.
+  const acteursDe = (f) => nomsPersonnes(f.fields[FF.acteurs]).slice(0, 4);
+  const realDe = (f) => nomsPersonnes(f.fields[FF.realisateurs]).slice(0, 2);
+  const idsPersonnes = [...new Set(choix.flatMap((c) => [...acteursDe(parId.get(c.id)), ...realDe(parId.get(c.id))]).filter((x) => ID_REC.test(x)))];
+  let nomPersonne = new Map();
+  if (idsPersonnes.length) {
+    try {
+      const personnes = await chercherParIds(TABLE_PERSONNES, idsPersonnes, ["Nom"]);
+      nomPersonne = new Map(personnes.map((p) => [p.id, texteChamp(p.fields.Nom)]));
+    } catch (e) {
+      console.error("PERSONNES illisible :", e.message);
+    }
+  }
+  const noms = (liste) => liste.map((x) => (ID_REC.test(x) ? nomPersonne.get(x) : x)).filter(Boolean);
 
   const famille = await avisFamilleDe(avis, choix.map((c) => c.id), membreId);
 
@@ -1025,7 +1074,7 @@ async function parLots(elements, n, fn) {
 }
 
 // ----- Airtable : ce qui existe déjà -----
-async function chercherTout(table, formule, champs) {
+async function chercherTout(table, formule, champs, base) {
   const recs = [];
   let offset;
   do {
@@ -1033,7 +1082,7 @@ async function chercherTout(table, formule, champs) {
     if (formule) q.set("filterByFormula", formule);
     for (const c of champs || []) q.append("fields[]", c);
     if (offset) q.set("offset", offset);
-    const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
+    const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`, undefined, base);
     recs.push(...(data.records || []));
     offset = data.offset;
   } while (offset);
@@ -1226,73 +1275,99 @@ async function importer(session, corps) {
   if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
 
   const existants = await existantsParTmdb(elements.map((e) => ({ media: e.media, id: e.tmdbId })));
-  const details = new Map();
-  const resultats = [];
   const jour = new Date().toISOString().slice(0, 10);
+  const resultats = new Array(elements.length);
 
-  // Séquentiel : un même film peut revenir plusieurs fois dans le lot.
-  for (const e of elements) {
+  // 1) Ce qu'il faut créer : les fiches FILMS manquantes (une seule par film, même s'il revient dans le lot)
+  //    et les exemplaires. Les supports déjà prévus dans ce lot comptent pour les doublons.
+  const aCreer = new Map(); // cle → { d, champs, exemplaires: [{ e, k }] }
+  const exemplaires = []; // { e, k, cle }
+  const supportsPrevus = new Map(); // cle → Set(support)
+  for (const [k, e] of elements.entries()) {
+    const cle = cleMedia(e.media, e.tmdbId);
+    const film = existants.get(cle);
+    const prevus = supportsPrevus.get(cle) || new Set();
+    const deja = (film ? film.exemplaires.some((x) => x.support === e.support) : false) || prevus.has(e.support);
+    if (deja && !e.doublon) {
+      resultats[k] = { tmdbId: e.tmdbId, statut: "doublon", titre: film ? film.titre : null, message: `Déjà présent en ${e.support}` };
+      continue;
+    }
+    prevus.add(e.support);
+    supportsPrevus.set(cle, prevus);
+    exemplaires.push({ e, k, cle });
+    if (!film && !aCreer.has(cle)) aCreer.set(cle, null);
+  }
+
+  // 2) Détails TMDb (+ tags IA) des nouveaux films, puis création groupée (10 fiches par appel Airtable).
+  const echecs = new Map(); // cle → message
+  const nouveaux = [];
+  for (const cle of aCreer.keys()) {
+    const e = exemplaires.find((x) => x.cle === cle).e;
     try {
-      const cle = cleMedia(e.media, e.tmdbId);
-      let film = existants.get(cle);
-      if (film && !e.doublon && film.exemplaires.some((x) => x.support === e.support)) {
-        resultats.push({ tmdbId: e.tmdbId, statut: "doublon", titre: film.titre, message: `Déjà présent en ${e.support}` });
-        continue;
-      }
-      let filmCree = false;
-      if (!film) {
-        let d = details.get(cle);
-        if (!d) {
-          if (e.media === "serie") {
-            const t = await tmdb(`tv/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
-            if (!t) throw new HttpError(404, "Série introuvable sur TMDb");
-            d = {
-              ...commeFilm(t),
-              runtime: (t.episode_run_time || [])[0] || null,
-              // pas de « réalisateur » pour une série : on garde les créateurs
-              credits: { cast: (t.credits && t.credits.cast) || [], crew: (t.created_by || []).map((c) => ({ job: "Director", name: c.name })) },
-            };
-          } else {
-            d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
-            if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
-          }
-          details.set(cle, d);
-        }
-        let ia = null;
-        if (env("OPENAI_API_KEY")) {
-          try {
-            ia = await tagsEtResume(d, e.media);
-          } catch (err) {
-            console.error("Tags IA :", err.message);
-          }
-        }
-        const champs = {
-          [FF.titre]: d.title,
-          [FF.titreOriginal]: d.original_title,
-          [FF.annee]: anneeDe(d.release_date),
-          [FF.synopsis]: d.overview || undefined,
-          [FF.duree]: d.runtime || undefined,
-          [FF.noteTmdb]: typeof d.vote_average === "number" ? Math.round(d.vote_average * 10) / 10 : undefined,
-          [FF.idTmdb]: d.id,
-          [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
-          [FF.genres]: (d.genres || []).map((g) => g.name),
-          [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name),
-          [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name),
-          [FF.tags]: ia ? ia.tags : undefined,
-          [FF.resumeIa]: ia ? ia.resume : undefined,
-          [FF.aEnrichir]: false,
-          [FF.aVerifier]: false,
-          [FF.type]: e.media === "serie" ? TYPE_SERIE : TYPE_FILM,
+      let d;
+      if (e.media === "serie") {
+        const t = await tmdb(`tv/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
+        if (!t) throw new HttpError(404, "Série introuvable sur TMDb");
+        d = {
+          ...commeFilm(t),
+          runtime: (t.episode_run_time || [])[0] || null,
+          // pas de « réalisateur » pour une série : on garde les créateurs
+          credits: { cast: (t.credits && t.credits.cast) || [], crew: (t.created_by || []).map((c) => ({ job: "Director", name: c.name })) },
         };
-        for (const k of Object.keys(champs)) if (champs[k] === undefined || champs[k] === null) delete champs[k];
-        const rec = await creer(TABLE_FILMS, champs);
-        film = { filmId: rec.id, titre: d.title, exemplaires: [] };
-        existants.set(cle, film);
-        filmCree = true;
+      } else {
+        d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
+        if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
       }
-      const nom = `${film.titre} — ${e.support}${e.coffret ? ` (${e.coffret})` : ""}`;
-      const ex = await creer(TABLE_EXEMPLAIRES, {
-        [FE.nom]: nom,
+      let ia = null;
+      if (env("OPENAI_API_KEY")) {
+        try {
+          ia = await tagsEtResume(d, e.media);
+        } catch (err) {
+          console.error("Tags IA :", err.message);
+        }
+      }
+      const champs = {
+        [FF.titre]: d.title,
+        [FF.titreOriginal]: d.original_title,
+        [FF.annee]: anneeDe(d.release_date),
+        [FF.synopsis]: d.overview || undefined,
+        [FF.duree]: d.runtime || undefined,
+        [FF.noteTmdb]: typeof d.vote_average === "number" ? Math.round(d.vote_average * 10) / 10 : undefined,
+        [FF.idTmdb]: d.id,
+        [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
+        [FF.genres]: (d.genres || []).map((g) => g.name),
+        // Texte « Nom 1, Nom 2 » : plus de fiche PERSONNES (offre gratuite limitée à 1 000 enregistrements).
+        [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name).join(", ") || undefined,
+        [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name).join(", ") || undefined,
+        [FF.tags]: ia ? ia.tags : undefined,
+        [FF.resumeIa]: ia ? ia.resume : undefined,
+        [FF.aEnrichir]: false,
+        [FF.aVerifier]: false,
+        [FF.type]: e.media === "serie" ? TYPE_SERIE : TYPE_FILM,
+      };
+      for (const c of Object.keys(champs)) if (champs[c] === undefined || champs[c] === null) delete champs[c];
+      nouveaux.push({ cle, champs });
+    } catch (err) {
+      if (!(err instanceof HttpError)) console.error("Import", e.tmdbId, err.message);
+      echecs.set(cle, err instanceof HttpError ? err.message : "Erreur d'import");
+    }
+  }
+  try {
+    const recs = await creerLot(TABLE_FILMS, nouveaux.map((n) => n.champs));
+    nouveaux.forEach((n, i) => existants.set(n.cle, { filmId: recs[i].id, titre: n.champs[FF.titre], exemplaires: [], cree: true }));
+  } catch (err) {
+    console.error("Import FILMS", err.message);
+    for (const n of nouveaux) echecs.set(n.cle, "Erreur d'import");
+  }
+
+  // 3) Exemplaires, eux aussi 10 par appel.
+  const prets = exemplaires.filter((x) => !echecs.has(x.cle));
+  for (const x of exemplaires) if (echecs.has(x.cle)) resultats[x.k] = { tmdbId: x.e.tmdbId, statut: "erreur", message: echecs.get(x.cle) };
+  try {
+    const recs = await creerLot(TABLE_EXEMPLAIRES, prets.map(({ e, cle }) => {
+      const film = existants.get(cle);
+      return {
+        [FE.nom]: `${film.titre} — ${e.support}${e.coffret ? ` (${e.coffret})` : ""}`,
         [FE.film]: [film.filmId],
         [FE.support]: e.support,
         ...(e.coffret ? { [FE.coffret]: e.coffret } : {}),
@@ -1300,14 +1375,20 @@ async function importer(session, corps) {
         ...(e.emplacement ? { [FE.emplacement]: e.emplacement } : {}),
         [FE.steelbook]: e.steelbook,
         [FE.notes]: `Importé depuis une photo le ${jour}`,
-      });
-      film.exemplaires.push({ id: ex.id, support: e.support, coffret: e.coffret });
-      resultats.push({ tmdbId: e.tmdbId, media: e.media, statut: filmCree ? "film_et_exemplaire" : "exemplaire", titre: film.titre, filmId: film.filmId, exemplaireId: ex.id });
-    } catch (err) {
-      if (!(err instanceof HttpError)) console.error("Import", e.tmdbId, err.message);
-      resultats.push({ tmdbId: e.tmdbId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" });
-    }
+      };
+    }));
+    const vus = new Set();
+    prets.forEach(({ e, k, cle }, i) => {
+      const film = existants.get(cle);
+      const filmCree = film.cree && !vus.has(cle);
+      vus.add(cle);
+      resultats[k] = { tmdbId: e.tmdbId, media: e.media, statut: filmCree ? "film_et_exemplaire" : "exemplaire", titre: film.titre, filmId: film.filmId, exemplaireId: recs[i].id };
+    });
+  } catch (err) {
+    console.error("Import EXEMPLAIRES", err.message);
+    for (const { e, k } of prets) resultats[k] = { tmdbId: e.tmdbId, statut: "erreur", message: "Erreur d'import" };
   }
+  if (nouveaux.length) oublier("films:");
   return { resultats };
 }
 
@@ -1352,6 +1433,7 @@ async function mettreAJourNotes(session) {
   const lot = aFaire.slice(0, NOTES_LOT);
   const jour = new Date().toISOString().slice(0, 10);
   let misAJour = 0, sansNote = 0, quota = null;
+  const majs = []; // écrites ensemble à la fin, 10 par appel Airtable
 
   for (const f of lot) {
     try {
@@ -1370,13 +1452,15 @@ async function mettreAJourNotes(session) {
         if (n.imdb !== null) misAJour++;
         else sansNote++;
       } else sansNote++;
-      await modifier(TABLE_FILMS, f.id, champs);
+      majs.push({ id: f.id, fields: champs });
     } catch (e) {
       if (e instanceof HttpError && (e.status === 429 || e.status === 503)) { quota = e.message; break; }
       console.error("Notes IMDb", f.id, e.message);
       sansNote++;
     }
   }
+  await modifierLot(TABLE_FILMS, majs);
+  if (majs.length) oublier("films:");
   const traites = misAJour + sansNote;
   return { misAJour, sansNote, restants: aFaire.length - traites, arret: quota };
 }
@@ -1393,6 +1477,9 @@ async function mettreAJourNotes(session) {
 // MusicBrainz : gratuit, sans clé, 1 requête par seconde et User-Agent identifiable obligatoires.
 
 const TABLE_ALBUMS = "ALBUMS";
+// La CDthèque a sa propre base Airtable (offre gratuite : 1 000 enregistrements par base).
+// Sans AIRTABLE_BASE_MUSIQUE, les tables musique sont cherchées dans la base des films.
+const baseMusique = () => env("AIRTABLE_BASE_MUSIQUE", env("AIRTABLE_BASE_ID"));
 const TABLE_ARTISTES = "ARTISTES";
 const TABLE_EX_MUSIQUE = "EXEMPLAIRES_MUSIQUE";
 const FAL = {
@@ -1502,7 +1589,7 @@ async function albumsParMbid(ids) {
   const uniques = [...new Set(ids.filter((id) => MBID.test(id)))];
   for (let i = 0; i < uniques.length; i += 30) {
     const lot = uniques.slice(i, i + 30);
-    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map((id) => `{${FAL.idMb}}=${chaineFormule(id)}`)), [FAL.titre, FAL.idMb, FAL.exemplaires]);
+    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map((id) => `{${FAL.idMb}}=${chaineFormule(id)}`)), [FAL.titre, FAL.idMb, FAL.exemplaires], baseMusique());
     for (const r of recs) res.set(r.fields[FAL.idMb], { albumId: r.id, titre: r.fields[FAL.titre], exIds: r.fields[FAL.exemplaires] || [] });
   }
   return res;
@@ -1512,7 +1599,7 @@ async function supportsDesExemplaires(exIds) {
   const parId = new Map();
   for (let i = 0; i < exIds.length; i += 40) {
     const lot = exIds.slice(i, i + 40);
-    const recs = await chercherTout(TABLE_EX_MUSIQUE, ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)), [FEM.support, FEM.emplacement]);
+    const recs = await chercherTout(TABLE_EX_MUSIQUE, ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)), [FEM.support, FEM.emplacement], baseMusique());
     for (const r of recs) parId.set(r.id, { support: r.fields[FEM.support] || null, emplacement: r.fields[FEM.emplacement] || null });
   }
   return parId;
@@ -1718,73 +1805,111 @@ function pistesTexte(media) {
   return { texte: lignes.join("\n").slice(0, 20000), minutes: total ? Math.round(total / 60000) : null };
 }
 
-// Cherche ou crée les artistes (par ID MusicBrainz) ; renvoie leurs identifiants Airtable.
-async function idsArtistes(credit, cache) {
-  const ids = [];
-  for (const c of credit || []) {
-    const a = c.artist;
-    if (!a || !MBID.test(a.id || "")) continue;
-    if (!cache.has(a.id)) {
-      const [rec] = await chercher(TABLE_ARTISTES, `{${FAR.idMb}}=${chaineFormule(a.id)}`);
-      const nom = a.id === ARTISTES_DIVERS ? "Artistes divers" : a.name;
-      cache.set(a.id, rec ? rec.id : (await creer(TABLE_ARTISTES, { [FAR.nom]: nom, [FAR.idMb]: a.id })).id);
-    }
-    ids.push(cache.get(a.id));
+// Artistes : une lecture pour tout le lot, puis création groupée de ceux qui manquent.
+// credits : liste d'« artist-credit » MusicBrainz ; renvoie Map(MBID artiste → identifiant Airtable).
+async function idsArtistes(credits) {
+  const parMbid = new Map();
+  for (const c of credits.flat()) if (c && c.artist && MBID.test(c.artist.id || "")) parMbid.set(c.artist.id, c.artist.name);
+  const ids = new Map();
+  const mbids = [...parMbid.keys()];
+  for (let i = 0; i < mbids.length; i += 30) {
+    const lot = mbids.slice(i, i + 30);
+    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((id) => `{${FAR.idMb}}=${chaineFormule(id)}`)), [FAR.idMb], baseMusique());
+    for (const r of recs) ids.set(r.fields[FAR.idMb], r.id);
   }
-  return [...new Set(ids)];
+  const manquants = mbids.filter((id) => !ids.has(id));
+  const crees = await creerLot(TABLE_ARTISTES, manquants.map((id) => ({ [FAR.nom]: id === ARTISTES_DIVERS ? "Artistes divers" : parMbid.get(id), [FAR.idMb]: id })), baseMusique());
+  manquants.forEach((id, i) => ids.set(id, crees[i].id));
+  return ids;
 }
 
+// Import groupé : MusicBrainz est relu pour chaque album (1 requête par seconde), mais Airtable ne reçoit
+// qu'une poignée d'appels pour tout le lot (lectures groupées, créations par 10).
 async function importerCd(session, corps) {
   exigerAdmin(session);
   if (!Array.isArray(corps.elements) || !corps.elements.length) throw new HttpError(400, "Rien à importer");
   if (corps.elements.length > IMPORT_CD_MAX) throw new HttpError(400, `${IMPORT_CD_MAX} albums maximum par import`);
   const elements = corps.elements.map(validerElementCd);
   const jour = new Date().toISOString().slice(0, 10);
-  const cacheArtistes = new Map();
-  const resultats = [];
+  const resultats = new Array(elements.length);
+  const erreur = (k, err) => {
+    if (!(err instanceof HttpError)) console.error("Import CD", elements[k].releaseId, err.message);
+    resultats[k] = { releaseId: elements[k].releaseId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" };
+  };
 
-  for (const e of elements) {
+  // 1) MusicBrainz, une édition après l'autre.
+  const infos = [];
+  for (const [k, e] of elements.entries()) {
     try {
       const r = await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" });
-      if (!r || !r["release-group"]) throw new HttpError(404, "Album introuvable sur MusicBrainz");
-      const rg = r["release-group"];
-      const existants = await albumsParMbid([rg.id]);
-      let album = existants.get(rg.id);
-      if (album && !e.doublon && album.exIds.length) {
-        const ex = await supportsDesExemplaires(album.exIds);
-        if ([...ex.values()].some((x) => x.support === e.support)) {
-          resultats.push({ releaseId: e.releaseId, statut: "doublon", titre: album.titre, message: `Déjà présent en ${e.support}` });
-          continue;
-        }
+      if (!r || !r["release-group"] || !MBID.test(r["release-group"].id || "")) throw new HttpError(404, "Album introuvable sur MusicBrainz");
+      infos[k] = r;
+    } catch (err) {
+      erreur(k, err);
+    }
+  }
+
+  try {
+    // 2) Ce qui existe déjà (2 lectures pour tout le lot), et les doublons, y compris à l'intérieur du lot.
+    const existants = await albumsParMbid(infos.filter(Boolean).map((r) => r["release-group"].id));
+    const exIds = [...existants.values()].flatMap((v) => v.exIds);
+    const exemplairesExistants = exIds.length ? await supportsDesExemplaires(exIds) : new Map();
+    const supports = new Map([...existants].map(([rg, v]) => [rg, new Set(v.exIds.map((id) => (exemplairesExistants.get(id) || {}).support).filter(Boolean))]));
+    const aCreer = new Map(); // rg → r
+    const exemplaires = []; // { k, e, r, rg }
+    for (const [k, e] of elements.entries()) {
+      const r = infos[k];
+      if (!r) continue;
+      const rg = r["release-group"].id;
+      const sup = supports.get(rg) || new Set();
+      if (sup.has(e.support) && !e.doublon) {
+        resultats[k] = { releaseId: e.releaseId, statut: "doublon", titre: (existants.get(rg) || {}).titre || r["release-group"].title, message: `Déjà présent en ${e.support}` };
+        continue;
       }
-      let albumCree = false;
-      if (!album) {
-        let genres = genresMusique(r.genres);
-        if (!genres.length) {
-          const g = await musicbrainz(`release-group/${rg.id}`, { inc: "genres" });
+      sup.add(e.support);
+      supports.set(rg, sup);
+      if (!existants.has(rg) && !aCreer.has(rg)) aCreer.set(rg, r);
+      exemplaires.push({ k, e, r, rg });
+    }
+
+    // 3) Nouveaux albums : artistes (1 lecture + 1 création groupée), puis albums 10 par appel.
+    const artistes = await idsArtistes([...aCreer.values()].map((r) => r["artist-credit"] || []));
+    const nouveaux = [];
+    for (const [rg, r] of aCreer) {
+      let genres = genresMusique(r.genres);
+      if (!genres.length) {
+        try {
+          const g = await musicbrainz(`release-group/${rg}`, { inc: "genres" });
           genres = genresMusique(g && g.genres);
+        } catch {
+          genres = []; // les genres sont facultatifs
         }
-        const pistes = pistesTexte(r.media);
-        const label = ((r["label-info"] || []).find((l) => l.label) || {}).label;
-        const champs = {
-          [FAL.titre]: rg.title || r.title,
-          [FAL.artistes]: await idsArtistes(r["artist-credit"], cacheArtistes),
-          [FAL.annee]: anneeDe(rg["first-release-date"]) || anneeDe(r.date),
-          [FAL.genres]: genres,
-          [FAL.type]: typeAlbum(rg),
-          [FAL.label]: label ? label.name : undefined,
-          [FAL.pistes]: pistes.texte || undefined,
-          [FAL.duree]: pistes.minutes || undefined,
-          [FAL.idMb]: rg.id,
-          // Pochette de l'édition si elle existe, sinon celle de l'album : Airtable la télécharge lui-même.
-          [FAL.pochette]: [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg.id, 500) }],
-        };
-        for (const k of Object.keys(champs)) if (champs[k] === undefined || champs[k] === null || (Array.isArray(champs[k]) && !champs[k].length)) delete champs[k];
-        const rec = await creer(TABLE_ALBUMS, champs);
-        album = { albumId: rec.id, titre: champs[FAL.titre], exIds: [] };
-        albumCree = true;
       }
-      const ex = await creer(TABLE_EX_MUSIQUE, {
+      const pistes = pistesTexte(r.media);
+      const label = ((r["label-info"] || []).find((l) => l.label) || {}).label;
+      const champs = {
+        [FAL.titre]: r["release-group"].title || r.title,
+        [FAL.artistes]: [...new Set((r["artist-credit"] || []).map((c) => c.artist && artistes.get(c.artist.id)).filter(Boolean))],
+        [FAL.annee]: anneeDe(r["release-group"]["first-release-date"]) || anneeDe(r.date),
+        [FAL.genres]: genres,
+        [FAL.type]: typeAlbum(r["release-group"]),
+        [FAL.label]: label ? label.name : undefined,
+        [FAL.pistes]: pistes.texte || undefined,
+        [FAL.duree]: pistes.minutes || undefined,
+        [FAL.idMb]: rg,
+        // Pochette de l'édition si elle existe, sinon celle de l'album : Airtable la télécharge lui-même.
+        [FAL.pochette]: [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg, 500) }],
+      };
+      for (const c of Object.keys(champs)) if (champs[c] === undefined || champs[c] === null || (Array.isArray(champs[c]) && !champs[c].length)) delete champs[c];
+      nouveaux.push({ rg, champs });
+    }
+    const albums = await creerLot(TABLE_ALBUMS, nouveaux.map((n) => n.champs), baseMusique());
+    nouveaux.forEach((n, i) => existants.set(n.rg, { albumId: albums[i].id, titre: n.champs[FAL.titre], exIds: [], cree: true }));
+
+    // 4) Exemplaires, 10 par appel.
+    const recs = await creerLot(TABLE_EX_MUSIQUE, exemplaires.map(({ e, r, rg }) => {
+      const album = existants.get(rg);
+      return {
         [FEM.nom]: `${album.titre} — ${e.support}`,
         [FEM.album]: [album.albumId],
         [FEM.support]: e.support,
@@ -1793,23 +1918,29 @@ async function importerCd(session, corps) {
         ...(e.edition ? { [FEM.edition]: e.edition } : {}),
         ...(e.emplacement ? { [FEM.emplacement]: e.emplacement } : {}),
         [FEM.notes]: `Ajouté depuis l'app le ${jour}`,
-      });
-      resultats.push({ releaseId: e.releaseId, statut: albumCree ? "album_et_exemplaire" : "exemplaire", titre: album.titre, albumId: album.albumId, exemplaireId: ex.id });
-    } catch (err) {
-      if (!(err instanceof HttpError)) console.error("Import CD", e.releaseId, err.message);
-      resultats.push({ releaseId: e.releaseId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" });
-    }
+      };
+    }), baseMusique());
+    const vus = new Set();
+    exemplaires.forEach(({ k, e, rg }, i) => {
+      const album = existants.get(rg);
+      resultats[k] = { releaseId: e.releaseId, statut: album.cree && !vus.has(rg) ? "album_et_exemplaire" : "exemplaire", titre: album.titre, albumId: album.albumId, exemplaireId: recs[i].id };
+      vus.add(rg);
+    });
+  } catch (err) {
+    for (const k of elements.keys()) if (!resultats[k]) erreur(k, err);
   }
+  oublier("musique:");
   return { resultats };
 }
 
 // ----- /musique-catalogue -----
 async function catalogueMusique() {
-  const [albums, artistes, exemplaires] = await Promise.all([
-    chercherTout(TABLE_ALBUMS, "", [FAL.titre, FAL.artistes, FAL.annee, FAL.pochette, FAL.genres, FAL.type, FAL.label, FAL.pistes, FAL.duree, FAL.tags, FAL.exemplaires]),
-    chercherTout(TABLE_ARTISTES, "", [FAR.nom]),
-    chercherTout(TABLE_EX_MUSIQUE, "", [FEM.support, FEM.emplacement, FEM.edition, FEM.pretA]),
-  ]);
+  // Gardé 2 min en cache (vidé par un import) : ouvrir l'onglet plusieurs fois ne coûte pas 3 appels à chaque fois.
+  const [albums, artistes, exemplaires] = await enCache("musique:catalogue", 2 * 60000, () => Promise.all([
+    chercherTout(TABLE_ALBUMS, "", [FAL.titre, FAL.artistes, FAL.annee, FAL.pochette, FAL.genres, FAL.type, FAL.label, FAL.pistes, FAL.duree, FAL.tags, FAL.exemplaires], baseMusique()),
+    chercherTout(TABLE_ARTISTES, "", [FAR.nom], baseMusique()),
+    chercherTout(TABLE_EX_MUSIQUE, "", [FEM.support, FEM.emplacement, FEM.edition, FEM.pretA], baseMusique()),
+  ]));
   const nomDe = new Map(artistes.map((a) => [a.id, a.fields[FAR.nom] || ""]));
   const exDe = new Map(exemplaires.map((x) => [x.id, x.fields]));
   return {
@@ -1839,4 +1970,4 @@ async function catalogueMusique() {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };
+export const _interne = { viderCache: () => cache.clear(), appelsAirtable: () => appelsAirtable, nomsPersonnes, genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };

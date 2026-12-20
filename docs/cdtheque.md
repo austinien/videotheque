@@ -33,9 +33,11 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
 
 ## Tables Airtable
 
+Depuis le 20 déc., la musique vit dans une **base séparée « Ma CDthèque »** (`appyPiZ4oh3sOg7CV`), pour ne pas épuiser les 1 000 enregistrements de la base films (offre gratuite). La fonction la trouve grâce à la variable `AIRTABLE_BASE_MUSIQUE`. Sans cette variable, elle utilise la base films comme avant. Voir [limites-airtable.md](limites-airtable.md).
+
 | Table | Contenu |
 |---|---|
-| ARTISTES | Nom, ID MusicBrainz, Photo, Albums (lien) |
+| ARTISTES | Nom, ID MusicBrainz, Albums (lien) |
 | ALBUMS | Titre, Artistes (lien), Année, Pochette, Genres, Type (Album, Compilation, Live, Single / EP, Bande originale), Label, Pistes, Durée (min), Tags / ambiance, Résumé IA, ID MusicBrainz, À vérifier, Exemplaires (lien) |
 | EXEMPLAIRES_MUSIQUE | Exemplaire, Album (lien), Support (CD, Vinyle, Coffret CD, Cassette, SACD), Édition, Code-barres, ID MusicBrainz release, Emplacement, Prêté à, Notes |
 
@@ -61,7 +63,8 @@ MusicBrainz compte cette limite **par adresse IP**, et les fonctions Scaleway pa
 - MusicBrainz et Cover Art Archive : gratuits.
 - Recherche par titre ou code-barres tapé, et code-barres lu par le téléphone : aucun appel OpenAI.
 - Lecture de photo par OpenAI : même modèle (`OPENAI_MODELE_VISION`) et **même quota journalier** (`PHOTOS_QUOTA_JOUR`, compteur partagé avec les photos de films). Le nombre de jetons s'affiche à l'écran.
-- Airtable : 1 album = 1 à 3 enregistrements (album, exemplaire, artiste s'il est nouveau). Pense à la limite d'enregistrements de ton offre.
+- Airtable : 1 album = 1 à 3 enregistrements (album, exemplaire, artiste s'il est nouveau), dans la base « Ma CDthèque ».
+- Appels API Airtable : un ajout de 10 CD coûte environ 5 appels (lectures groupées, puis créations par lots de 10), au lieu d'environ 40 avant.
 
 ## Mise en place (écran par écran, avec captures si l'interface diffère)
 
