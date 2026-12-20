@@ -181,6 +181,11 @@ button.petit { width: auto; margin: 6px 0 0; padding: 8px 14px; font-size: 14px;
 button.discret.petit { padding: 8px 4px; }
 .mon-avis { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
 .avis-commentaire { margin: 4px 0 0; font-style: italic; }
+.avis-famille { list-style: none; margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid var(--bordure); font-size: 14px; }
+.avis-famille li + li { margin-top: 6px; }
+.avis-famille li > strong { margin-right: 4px; }
+.avis-famille .badge { margin: 0 4px 0 0; }
+.avis-famille .avis-commentaire { margin: 2px 0 0; }
 .form-avis { border-top: 1px solid var(--bordure); padding-top: 8px; }
 .form-avis .ligne { gap: 8px; }
 .form-avis .ligne button.petit { margin-top: 0; }

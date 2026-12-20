@@ -189,6 +189,7 @@ function afficherRecommandation(r) {
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         el("div", {}, ...badges),
         el("p", { class: "reco-raison", textContent: f.raison }),
+        blocFamille(f),
         f.id ? blocAvis(f) : null)));
   }
   if (!enfants.length) enfants.push(el("p", { textContent: "Je n'ai rien trouvé qui corresponde, essaie autrement 🙂" }));
@@ -218,7 +219,8 @@ function blocAvis(film) {
       return;
     }
     const resume = el("div", { class: "mon-avis" },
-      el("span", { class: "badge ok", textContent: "Vu" + (a.note ? " · " + a.note + "/10" : "") }),
+      el("strong", { textContent: "Toi" }),
+      el("span", { class: "badge ok", textContent: a.note ? a.note + "/10" : "Vu" }),
       el("span", { class: "lu", textContent: a.date ? " le " + dateFr(a.date) : " de mémoire" }));
     const modif = el("button", { type: "button", class: "discret petit", textContent: "Modifier mon avis" });
     modif.addEventListener("click", () => formulaire());
@@ -280,6 +282,18 @@ function blocAvis(film) {
   return zone;
 }
 
+// Avis des autres membres (lecture seule) : « Julien 8/10 · de mémoire · “commentaire” ».
+function blocFamille(film) {
+  const liste = film.avisFamille || [];
+  if (!liste.length) return null;
+  return el("ul", { class: "avis-famille", "aria-label": "Avis de la famille" },
+    ...liste.map((a) => el("li", {},
+      el("strong", { textContent: a.prenom }),
+      el("span", { class: "badge ok", textContent: a.note ? a.note + "/10" : "Vu" }),
+      el("span", { class: "lu", textContent: a.date ? "le " + dateFr(a.date) : "de mémoire" }),
+      a.commentaire ? el("div", { class: "avis-commentaire", textContent: "« " + a.commentaire + " »" }) : null)));
+}
+
 async function chercherFilmAvis() {
   const q = $("titre-avis").value.trim();
   if (q.length < 2) return message("msg-avis", "Tape au moins 2 lettres du titre.");
@@ -295,6 +309,7 @@ async function chercherFilmAvis() {
         el("div", { class: "corps" },
           el("div", { class: "reco-titre", textContent: f.titre }),
           infos ? el("div", { class: "lu", textContent: infos }) : null,
+          blocFamille(f),
           blocAvis(f)));
     }));
   } catch (e) {

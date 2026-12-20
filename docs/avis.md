@@ -4,6 +4,7 @@ Statut : **code testé localement** (tests automatisés avec Airtable simulé ; 
 
 ## Ce qui change
 
+- Sur chaque carte (recommandation et recherche) : les avis des autres membres qui ont vu le film, meilleures notes d'abord.
 - Sur chaque carte de recommandation : bouton « 👁️ J'ai vu ce film » (ou mon avis, s'il existe, avec « Modifier mon avis »).
 - Nouveau bloc « ⭐ Noter un film que j'ai vu » : recherche par titre dans la vidéothèque, puis même bouton.
 - Formulaire : note de 1 à 10 (obligatoire), commentaire (facultatif, 1000 caractères), date du visionnage (aujourd'hui par défaut) ou case « Vu il y a longtemps (de mémoire) » qui laisse la date vide.
@@ -15,8 +16,9 @@ Statut : **code testé localement** (tests automatisés avec Airtable simulé ; 
 - `POST /chercher-film { q }` : 8 films maximum, recherche sans accents sur Titre et Titre original.
 - Le membre vient **toujours** de la session (ACCES → Membre). Un champ `membre` envoyé par le navigateur est ignoré. Un accès sans membre relié reçoit 403.
 - Un seul avis par membre et par film : un 2e envoi modifie l'avis existant (les cases « À voir en priorité » / « À revoir » sont conservées).
-- Le navigateur ne reçoit que **son propre** avis (`monAvis`), jamais celui des autres membres.
-- Champs AVIS écrits : Membre, Film, Vu, Note personnelle /10, Commentaire, Date de dernier visionnage. Aucun nouveau champ Airtable.
+- Le navigateur reçoit son propre avis (`monAvis`) et, pour l'affichage, les avis **vus** des autres membres (`avisFamille` : prénom, note, commentaire, date), choix de Thomas du 20 déc. 2026. Aucun identifiant de membre n'est envoyé.
+- La consigne envoyée à l'IA ne contient toujours **que** les avis du membre de la session.
+- Champs AVIS écrits : Membre, Film, Vu, Note personnelle /10, Commentaire, Date de dernier visionnage. Aucun nouveau champ Airtable. Le jeton Airtable lit aussi MEMBRES (Prénom).
 
 ## Déploiement
 

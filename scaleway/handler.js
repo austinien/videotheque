@@ -480,7 +480,7 @@ async function recommanderInterne(session, demande) {
   const [films, genres, avis] = await Promise.all([
     chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue()),
     chercherTout(TABLE_GENRES, "", ["Genre"]),
-    membreId ? chercherTout(TABLE_AVIS, "", Object.values(FA)) : Promise.resolve([]),
+    chercherTout(TABLE_AVIS, "", Object.values(FA)),
   ]);
   const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
   const genresDe = (f) => (f.fields[FF.genres] || []).map((id) => nomGenre.get(id)).filter(Boolean);
@@ -547,6 +547,8 @@ ${catalogue}`;
   const nomPersonne = new Map(personnes.map((p) => [p.id, texteChamp(p.fields.Nom)]));
   const noms = (ids) => ids.map((id) => nomPersonne.get(id)).filter(Boolean);
 
+  const famille = await avisFamilleDe(avis, choix.map((c) => c.id), membreId);
+
   return {
     intro: typeof resultat.intro === "string" ? resultat.intro : "",
     films: choix.map((c) => {
@@ -563,6 +565,7 @@ ${catalogue}`;
         id: f.id,
         vu: !!(a && a.fields[FA.vu]),
         monAvis: avisPublic(a),
+        avisFamille: famille(f.id),
         raison: c.raison,
       };
     }),
@@ -579,6 +582,7 @@ ${catalogue}`;
 // POST /chercher-film { q: "titre" } → films du catalogue avec mon avis, pour noter un film vu.
 const COMMENTAIRE_MAX = 1000;
 const RECHERCHE_MAX = 8;
+const TABLE_MEMBRES = "MEMBRES";
 const ID_REC = /^rec[A-Za-z0-9]{14}$/;
 
 function membreDeSession(session) {
@@ -599,14 +603,35 @@ function avisPublic(a) {
   };
 }
 
-async function avisDuMembre(membreId, filmIds) {
+async function avisDuMembre(membreId, filmIds, tous) {
   // Filtre en code (les formules Airtable sur les liens renvoient des noms, pas des identifiants).
-  const tous = await chercherTout(TABLE_AVIS, "", Object.values(FA));
+  tous = tous || (await chercherTout(TABLE_AVIS, "", Object.values(FA)));
   const parFilm = new Map();
   for (const a of tous)
     if ((a.fields[FA.membre] || []).includes(membreId))
       for (const fid of a.fields[FA.film] || []) if (!filmIds || filmIds.includes(fid)) parFilm.set(fid, a);
   return parFilm;
+}
+
+// Avis des AUTRES membres (choix de Thomas : toute la famille voit les avis sur les cartes).
+// Seulement les films vus ; prénom lu dans MEMBRES. Ne sert qu'à l'affichage, jamais à la consigne de l'IA.
+// Renvoie une fonction filmId → [{ prenom, note, commentaire, date }], meilleures notes d'abord.
+async function avisFamilleDe(tousLesAvis, filmIds, membreId) {
+  const parFilm = new Map();
+  for (const a of tousLesAvis) {
+    if (!a.fields[FA.vu]) continue;
+    const auteur = texteChamp(a.fields[FA.membre]);
+    if (!auteur || auteur === membreId) continue;
+    for (const fid of a.fields[FA.film] || []) if (filmIds.includes(fid)) (parFilm.get(fid) || parFilm.set(fid, []).get(fid)).push([auteur, a]);
+  }
+  const auteurs = [...new Set([...parFilm.values()].flat().map(([m]) => m))];
+  const membres = auteurs.length ? await chercherParIds(TABLE_MEMBRES, auteurs, ["Prénom"]) : [];
+  const prenomDe = new Map(membres.map((m) => [m.id, texteChamp(m.fields["Prénom"])]));
+  return (fid) =>
+    (parFilm.get(fid) || [])
+      .map(([m, a]) => ({ prenom: prenomDe.get(m) || "Quelqu'un", ...avisPublic(a) }))
+      .map(({ vu, ...reste }) => reste)
+      .sort((x, y) => (y.note ?? 0) - (x.note ?? 0) || x.prenom.localeCompare(y.prenom, "fr"));
 }
 
 function dateValide(v) {
@@ -666,7 +691,9 @@ async function chercherFilm(session, corps) {
     .map(([, f]) => f);
   if (!trouves.length) return { films: [] };
   const ids = trouves.map((f) => f.id);
-  const [details, avis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche]), avisDuMembre(membreId, ids)]);
+  const [details, tousLesAvis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche]), chercherTout(TABLE_AVIS, "", Object.values(FA))]);
+  const avis = await avisDuMembre(membreId, ids, tousLesAvis);
+  const famille = await avisFamilleDe(tousLesAvis, ids, membreId);
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
     return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
@@ -679,6 +706,7 @@ async function chercherFilm(session, corps) {
       serie: f.fields[FF.type] === TYPE_SERIE,
       affiche: afficheDe.get(f.id) || null,
       monAvis: avisPublic(avis.get(f.id)),
+      avisFamille: famille(f.id),
     })),
   };
 }

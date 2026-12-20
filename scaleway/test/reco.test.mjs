@@ -72,6 +72,7 @@ beforeEach(async () => {
       [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Membre: [M_JULIEN], Actif: true },
     },
     COMPTEURS: {},
+    MEMBRES: { [M_TOM]: { "Prénom": "Tom" }, [M_JULIEN]: { "Prénom": "Julien" } },
     GENRES: {
       [G_ACTION]: { Genre: "Action" }, [G_THRILLER]: { Genre: "Thriller" },
       [G_HORREUR]: { Genre: "Horreur" }, [G_COMEDIE]: { Genre: "Comédie" },
@@ -128,7 +129,8 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
   assert.deepEqual(r.films[0], {
     titre: "Heat", annee: 1995, duree: 170, serie: false, genres: ["Action", "Thriller"],
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
-    affiche: "https://dl.airtable.com/heat-large.jpg", id: HEAT, vu: false, monAvis: null, raison: "R1",
+    affiche: "https://dl.airtable.com/heat-large.jpg", id: HEAT, vu: false, monAvis: null,
+    avisFamille: [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }], raison: "R1",
   });
   assert.equal(r.films[1].acteurs[0], "Tom Hardy");
   assert.equal(r.films[1].affiche, null);
@@ -182,12 +184,18 @@ test("RECO_MOTEUR=make : retour à l'ancien scénario, texte brut", async () => 
 // ---------- Avis ----------
 const avisDe = (membre, film) => Object.entries(tables.AVIS).filter(([, a]) => a.Membre.includes(membre) && a.Film.includes(film));
 
-test("avis : la réponse de recommandation contient mon avis, jamais celui des autres", async () => {
+test("avis : mon avis à part, ceux de la famille sur la carte, jamais dans la consigne de l'IA", async () => {
+  tables.AVIS[ID("a3")] = { Membre: [M_JULIEN], Film: [MADMAX], Vu: true, "Note personnelle /10": 6, Commentaire: "trop de bruit", "Date de dernier visionnage": "2026-11-02" };
+  tables.AVIS[ID("a4")] = { Membre: [M_JULIEN], Film: [CRASH], Vu: false, "À voir en priorité": true }; // pas vu : pas affiché
   reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }, { id: MADMAX, raison: "R2" }] };
   const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } }));
   assert.equal(r.films[0].monAvis, null); // Julien a vu Heat, pas Tom
-  assert.doesNotMatch(JSON.stringify(r), /secret de Julien/);
+  assert.deepEqual(r.films[0].avisFamille.map((a) => a.prenom), ["Julien"]);
   assert.deepEqual(r.films[1].monAvis, { vu: true, note: 9, commentaire: "", date: null });
+  assert.deepEqual(r.films[1].avisFamille, [{ prenom: "Julien", note: 6, commentaire: "trop de bruit", date: "2026-11-02" }]);
+  assert.doesNotMatch(JSON.stringify(r), /rec(mtom|mjulien)/); // pas d'identifiant de membre
+  const consigne = appelsOpenAI[0].input[0].content[0].text;
+  assert.doesNotMatch(consigne, /secret de Julien|trop de bruit|Julien/);
 });
 
 test("avis : création de mémoire (sans date), le membre vient de la session", async () => {
@@ -246,6 +254,10 @@ test("chercher-film : par titre (sans accents), avec mon avis", async () => {
   assert.equal(a.films[0].monAvis, null);
   const h = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "heat" } }));
   assert.equal(h.films[0].affiche, "https://dl.airtable.com/heat-large.jpg");
-  assert.equal(h.films[0].monAvis, null); // l'avis de Julien n'est pas renvoyé à Tom
+  assert.equal(h.films[0].monAvis, null); // l'avis de Julien n'est pas « mon » avis
+  assert.deepEqual(h.films[0].avisFamille, [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }]);
+  const j = lire(await appel("chercher-film", { jeton: jetonPour(JULIEN), corps: { q: "heat" } }));
+  assert.equal(j.films[0].monAvis.commentaire, "secret de Julien");
+  assert.deepEqual(j.films[0].avisFamille, []);
   assert.equal((await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "a" } })).statusCode, 400);
 });
