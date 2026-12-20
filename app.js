@@ -186,9 +186,20 @@ function blocResume(texte) {
   lien.addEventListener("click", () => {
     const replie = p.classList.toggle("replie");
     lien.textContent = replie ? "Lire la suite" : "Réduire";
+    if (replie) {
+      // En réduisant, la carte rétrécit : on la garde en vue au lieu de laisser la suivante prendre sa place.
+      const carte = lien.closest(".carte") || p;
+      if (carte.getBoundingClientRect().top < 0) carte.scrollIntoView({ block: "start" });
+    }
   });
-  // La hauteur n'est connue qu'une fois la carte affichée.
-  requestAnimationFrame(() => { if (p.scrollHeight > p.clientHeight + 2) lien.hidden = false; });
+  // La hauteur n'est connue que quand la carte est visible : les cartes d'« Afficher plus » sont cachées au départ.
+  // ResizeObserver se déclenche aussi quand elles apparaissent.
+  const verifier = () => {
+    if (!p.classList.contains("replie") || !p.clientHeight) return;
+    lien.hidden = p.scrollHeight <= p.clientHeight + 2;
+  };
+  if (window.ResizeObserver) new ResizeObserver(verifier).observe(p);
+  else requestAnimationFrame(verifier);
   return el("div", {}, p, lien);
 }
 function afficherRecommandation(r) {
