@@ -187,6 +187,7 @@ function afficherRecommandation(r) {
         infos ? el("div", { class: "lu", textContent: infos }) : null,
         f.realisateurs && f.realisateurs.length ? el("div", { class: "lu", textContent: "De " + f.realisateurs.join(", ") }) : null,
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
+        ligneNotes(f),
         el("div", {}, ...badges),
         el("p", { class: "reco-raison", textContent: f.raison }),
         blocFamille(f),
@@ -282,6 +283,14 @@ function blocAvis(film) {
   return zone;
 }
 
+// Notes publiques : « IMDb 8,3 · TMDb 7,9 ».
+function ligneNotes(film) {
+  const n = film.notes || {};
+  const f = (v) => String(v).replace(".", ",");
+  const parts = [n.imdb != null ? "IMDb " + f(n.imdb) : null, n.tmdb != null ? "TMDb " + f(n.tmdb) : null].filter(Boolean);
+  return parts.length ? el("div", { class: "notes-publiques", textContent: "★ " + parts.join(" · ") }) : null;
+}
+
 // Avis des autres membres (lecture seule) : « Julien 8/10 · de mémoire · “commentaire” ».
 function blocFamille(film) {
   const liste = film.avisFamille || [];
@@ -309,6 +318,7 @@ async function chercherFilmAvis() {
         el("div", { class: "corps" },
           el("div", { class: "reco-titre", textContent: f.titre }),
           infos ? el("div", { class: "lu", textContent: infos }) : null,
+          ligneNotes(f),
           blocFamille(f),
           blocAvis(f)));
     }));
@@ -531,6 +541,31 @@ $("btn-importer").addEventListener("click", async () => {
   } finally {
     $("btn-importer").disabled = false;
     dessinerCartes();
+  }
+});
+
+// Notes IMDb (admin) : rappelle le serveur par lots de 20 tant qu'il reste des films.
+$("btn-notes-imdb").addEventListener("click", async () => {
+  const bouton = $("btn-notes-imdb");
+  bouton.disabled = true;
+  let total = 0, sans = 0, avant = Infinity;
+  try {
+    for (;;) {
+      message("msg-notes", "Mise à jour des notes… " + total + " film(s) noté(s)");
+      const r = await api("/notes-imdb", { methode: "POST" });
+      total += r.misAJour;
+      sans += r.sansNote;
+      if (r.arret) { message("msg-notes", total + " film(s) mis à jour. " + r.arret + "."); break; }
+      if (!r.restants || r.restants >= avant) {
+        message("msg-notes", total + " film(s) mis à jour" + (sans ? ", " + sans + " sans note IMDb" : "") + (r.restants ? ", " + r.restants + " en erreur" : "") + ".", !r.restants);
+        break;
+      }
+      avant = r.restants;
+    }
+  } catch (e) {
+    message("msg-notes", e.message);
+  } finally {
+    bouton.disabled = false;
   }
 });
 

@@ -19,6 +19,7 @@
 //   MAKE_RECOMMANDATION_URL  (seulement si RECO_MOTEUR=make ou sans OPENAI_API_KEY)
 //   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
 //   TMDB_TOKEN          jeton de lecture TMDb (v4 « API Read Access Token »)
+//   OMDB_API_KEY        clé OMDb (gratuite, 1000 appels/jour) pour les notes IMDb et Metacritic
 
 import crypto from "node:crypto";
 
@@ -100,6 +101,7 @@ async function handle(event) {
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
+    if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
     if (route === "chercher-film" && methode === "POST") return json(200, await chercherFilm(session, lireCorps(event)));
 
     return json(404, { erreur: "Route inconnue" });
@@ -412,7 +414,12 @@ const FA = {
   priorite: "À voir en priorité", revoir: "À revoir", commentaire: "Commentaire",
 };
 const RECO_FILMS_MAX = 3;
-const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.resumeIa, FF.type, FF.realisateurs, FF.acteurs];
+const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.noteImdb, FF.resumeIa, FF.type, FF.realisateurs, FF.acteurs];
+// Notes publiques affichées sur les cartes (null si inconnues).
+const notesPubliques = (x) => ({
+  imdb: typeof x[FF.noteImdb] === "number" ? x[FF.noteImdb] : null,
+  tmdb: typeof x[FF.noteTmdb] === "number" ? x[FF.noteTmdb] : null,
+});
 
 const sansAccents = (s) => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 const tronquer = (s, n) => (s && s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s || "");
@@ -505,6 +512,7 @@ async function recommanderInterne(session, demande) {
         x[FF.duree] ? `${x[FF.duree]} min` : "durée ?",
         `genres : ${genresDe(f).join(", ") || "?"}`,
         `ambiance : ${(x[FF.tags] || []).join(", ") || "?"}`,
+        x[FF.noteImdb] != null ? `IMDb ${x[FF.noteImdb]}/10` : "",
         x[FF.noteTmdb] != null ? `TMDb ${x[FF.noteTmdb]}/10` : "",
         tronquer(x[FF.resumeIa], 220),
         `${prenom} : ${ligneAvis(avisParFilm.get(f.id))}`,
@@ -562,6 +570,7 @@ ${catalogue}`;
         acteurs: noms(acteursDe(f)),
         realisateurs: noms(realDe(f)),
         affiche: afficheDe.get(f.id) || null,
+        notes: notesPubliques(x),
         id: f.id,
         vu: !!(a && a.fields[FA.vu]),
         monAvis: avisPublic(a),
@@ -676,7 +685,7 @@ async function chercherFilm(session, corps) {
   const membreId = membreDeSession(session);
   const q = typeof corps.q === "string" ? sansAccents(corps.q.trim()).slice(0, 100) : "";
   if (q.length < 2) throw new HttpError(400, "Tape au moins 2 lettres du titre");
-  const films = await chercherTout(TABLE_FILMS, "", [FF.titre, FF.titreOriginal, FF.annee, FF.type]);
+  const films = await chercherTout(TABLE_FILMS, "", [FF.titre, FF.titreOriginal, FF.annee, FF.type, FF.noteImdb, FF.noteTmdb]);
   const score = (f) => {
     const t = sansAccents(f.fields[FF.titre] || ""), o = sansAccents(f.fields[FF.titreOriginal] || "");
     if (t === q || o === q) return 3;
@@ -705,6 +714,7 @@ async function chercherFilm(session, corps) {
       annee: f.fields[FF.annee] || null,
       serie: f.fields[FF.type] === TYPE_SERIE,
       affiche: afficheDe.get(f.id) || null,
+      notes: notesPubliques(f.fields),
       monAvis: avisPublic(avis.get(f.id)),
       avisFamille: famille(f.id),
     })),
@@ -738,6 +748,7 @@ const FF = {
   duree: "Durée", genres: "Genres", realisateurs: "Réalisateurs", acteurs: "Acteurs principaux",
   noteTmdb: "Note TMDb /10", tags: "Tags / ambiance", idTmdb: "ID TMDb", exemplaires: "EXEMPLAIRES",
   resumeIa: "Résumé IA", aVerifier: "À vérifier", aEnrichir: "À enrichir", type: "Type",
+  idImdb: "ID IMDb", noteImdb: "Note IMDb /10", noteMetacritic: "Note Metacritic /100", notesMaj: "Notes MAJ le",
 };
 // Valeurs du champ Type (sélection unique) ; vide = Film (films créés avant les séries).
 const TYPE_SERIE = "Série";
@@ -1287,6 +1298,76 @@ async function importer(session, corps) {
     }
   }
   return { resultats };
+}
+
+// =====================================================================
+// ---------- Notes IMDb et Metacritic (OMDb), réservé à l'administrateur ----------
+// =====================================================================
+// POST /notes-imdb : traite au plus NOTES_LOT films sans notes ou dont les notes ont plus de NOTES_JOURS jours.
+// ID IMDb lu sur TMDb (external_ids), puis notes lues sur OMDb. L'interface rappelle la route tant qu'il en reste.
+// OMDb gratuit = 1000 appels/jour : un film = 1 appel OMDb.
+const NOTES_LOT = 20;
+const NOTES_JOURS = 30;
+
+async function omdb(idImdb) {
+  const url = new URL("https://www.omdbapi.com/");
+  url.searchParams.set("apikey", env("OMDB_API_KEY"));
+  url.searchParams.set("i", idImdb);
+  const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (r.status === 401) {
+    const d = await r.json().catch(() => ({}));
+    if (/limit/i.test(d.Error || "")) throw new HttpError(429, "Quota OMDb du jour atteint, on continuera demain");
+    throw new HttpError(503, "Clé OMDb refusée");
+  }
+  if (!r.ok) {
+    console.error("OMDb", r.status); // jamais l'URL : elle contient la clé
+    throw new Error("OMDb " + r.status);
+  }
+  const d = await r.json();
+  if (d.Response === "False") {
+    if (/limit/i.test(d.Error || "")) throw new HttpError(429, "Quota OMDb du jour atteint, on continuera demain");
+    return { imdb: null, metacritic: null };
+  }
+  const nombre = (v) => (v && v !== "N/A" && !Number.isNaN(Number(v)) ? Number(v) : null);
+  return { imdb: nombre(d.imdbRating), metacritic: nombre(d.Metascore) };
+}
+
+async function mettreAJourNotes(session) {
+  exigerAdmin(session);
+  if (!env("OMDB_API_KEY")) throw new HttpError(503, "Notes IMDb non configurées (clé OMDb manquante)");
+  const films = await chercherTout(TABLE_FILMS, "", [FF.titre, FF.idTmdb, FF.idImdb, FF.type, FF.notesMaj]);
+  const limite = new Date(Date.now() - NOTES_JOURS * 86400000).toISOString().slice(0, 10);
+  const aFaire = films.filter((f) => !f.fields[FF.notesMaj] || f.fields[FF.notesMaj] < limite);
+  const lot = aFaire.slice(0, NOTES_LOT);
+  const jour = new Date().toISOString().slice(0, 10);
+  let misAJour = 0, sansNote = 0, quota = null;
+
+  for (const f of lot) {
+    try {
+      let idImdb = f.fields[FF.idImdb] || null;
+      if (!idImdb && Number.isInteger(f.fields[FF.idTmdb]) && env("TMDB_TOKEN")) {
+        const serie = f.fields[FF.type] === TYPE_SERIE;
+        const ext = await tmdb(`${serie ? "tv" : "movie"}/${f.fields[FF.idTmdb]}/external_ids`);
+        idImdb = ext && /^tt\d{5,10}$/.test(ext.imdb_id || "") ? ext.imdb_id : null;
+      }
+      const champs = { [FF.notesMaj]: jour };
+      if (idImdb) {
+        const n = await omdb(idImdb);
+        champs[FF.idImdb] = idImdb;
+        if (n.imdb !== null) champs[FF.noteImdb] = n.imdb;
+        if (n.metacritic !== null) champs[FF.noteMetacritic] = n.metacritic;
+        if (n.imdb !== null) misAJour++;
+        else sansNote++;
+      } else sansNote++;
+      await modifier(TABLE_FILMS, f.id, champs);
+    } catch (e) {
+      if (e instanceof HttpError && (e.status === 429 || e.status === 503)) { quota = e.message; break; }
+      console.error("Notes IMDb", f.id, e.message);
+      sansNote++;
+    }
+  }
+  const traites = misAJour + sansNote;
+  return { misAJour, sansNote, restants: aFaire.length - traites, arret: quota };
 }
 
 // Exporté pour les tests uniquement.

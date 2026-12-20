@@ -181,6 +181,7 @@ button.petit { width: auto; margin: 6px 0 0; padding: 8px 14px; font-size: 14px;
 button.discret.petit { padding: 8px 4px; }
 .mon-avis { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
 .avis-commentaire { margin: 4px 0 0; font-style: italic; }
+.notes-publiques { font-size: 13px; font-weight: 600; color: var(--alerte); }
 .avis-famille { list-style: none; margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid var(--bordure); font-size: 14px; }
 .avis-famille li + li { margin-top: 6px; }
 .avis-famille li > strong { margin-right: 4px; }
