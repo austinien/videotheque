@@ -2,7 +2,8 @@
 
 Historique :
 - 20 déc. 2026, PR 15 : catalogue et ajout par titre ou code-barres tapé. Déployé et fusionné.
-- PR suivante : ajout par photo (code-barres, pochette, tranches). Demande un nouveau déploiement Scaleway.
+- 20 déc. 2026, PR 16 : ajout par photo (code-barres, pochette, tranches). Déployé et fusionné.
+- PR suivante : photo de plusieurs CD avec cases à cocher et « Ajouter la sélection » ; relance automatique quand MusicBrainz répond « occupé » ; bouton « Réessayer » ; éditions DVD reléguées derrière les CD. Demande un nouveau déploiement Scaleway.
 
 Statut : **code testé localement**. La fonction Scaleway a des tests automatisés, avec MusicBrainz et Airtable simulés. L'écran a été testé dans un navigateur, en clair et en sombre, avec une API simulée. **Rien n'est déployé, et aucun appel réel à MusicBrainz n'a encore été fait** : le format des réponses vient de la documentation MusicBrainz et reste à confirmer au premier essai.
 
@@ -22,6 +23,8 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
 - **Photo du CD** (Admin seulement) :
   - Si le téléphone sait lire les codes-barres (Chrome sur Android), il le lit lui-même, gratuitement, puis MusicBrainz est interrogé.
   - Sinon (iPhone, code-barres absent ou inconnu), la photo est envoyée à OpenAI (`store: false`), qui lit le titre, l'artiste et le code-barres s'il est net. Ça marche pour une pochette, le dos d'un boîtier ou une rangée de tranches (15 disques maximum par photo). Pour chaque disque, MusicBrainz propose jusqu'à 3 albums.
+  - Pour chaque disque, le premier album proposé est coché, sauf s'il est déjà dans la CDthèque avec le même support. On décoche ou on coche un autre album, on change le support du disque si besoin, puis on clique sur **Ajouter la sélection**. L'envoi se fait par paquets de 5.
+  - Un disque que MusicBrainz n'a pas pu chercher a un bouton **🔁 Réessayer**.
   - La photo n'est stockée nulle part. Rien n'est écrit dans Airtable avant le clic sur « Ajouter ».
 - **Ajouter un CD** (Admin seulement) : on tape un titre (avec l'artiste si besoin) ou les chiffres du code-barres. MusicBrainz propose jusqu'à 8 albums, avec leur pochette, en privilégiant une édition CD française. Il signale aussi ce qui est déjà dans la CDthèque. Un clic sur « Ajouter » crée l'album et son exemplaire.
 - Doublons :
@@ -49,7 +52,9 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
 | `POST /musique-analyser-photo` `{image}` | Admin | Non (seulement le compteur de quota) |
 | `POST /musique-importer` `{elements:[{releaseId, support, emplacement?, edition?, doublon?}]}` | Admin | Oui : ARTISTES, ALBUMS (si nouveau), EXEMPLAIRES_MUSIQUE |
 
-Le serveur relit MusicBrainz lui-même à l'import : il ne fait pas confiance aux données du navigateur. Il respecte la limite de MusicBrainz (1 requête par seconde) et envoie un User-Agent identifiable, comme MusicBrainz l'exige. L'import est limité à 10 albums par appel.
+Le serveur relit MusicBrainz lui-même à l'import : il ne fait pas confiance aux données du navigateur. Il respecte la limite de MusicBrainz (1 requête par seconde) et envoie un User-Agent identifiable, comme MusicBrainz l'exige.
+
+MusicBrainz compte cette limite **par adresse IP**, et les fonctions Scaleway partagent leurs adresses de sortie. C'est sans doute pour cela que des « MusicBrainz est occupé » sont arrivés au premier essai de photo (7 disques), sans que la limite ait été dépassée. Le serveur relance donc automatiquement après 2 s, 4 s puis 8 s. Pour une photo, il s'arrête au bout d'environ 60 s (`CD_PHOTO_BUDGET_MS`), et les disques restants ont un bouton « Réessayer ». L'import est limité à 10 albums par appel.
 
 ## Coûts
 

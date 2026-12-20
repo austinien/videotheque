@@ -229,6 +229,10 @@ button.album .lu { font-size: 13px; line-height: 1.3; }
 .details-album .lu { margin-top: 6px; }
 .groupe-cd { margin-top: 16px; }
 .groupe-cd .groupe-titre { font-weight: 600; }
+.groupe-cd + .groupe-cd { border-top: 1px solid var(--bordure); padding-top: 14px; }
+.groupe-cd > select { padding: 8px 10px; font-size: 14px; margin-top: 6px; width: auto; }
+.carte.choisie { border-color: var(--accent); }
+#btn-ajouter-cds { position: sticky; bottom: 12px; box-shadow: var(--ombre); }
 #cd-candidats .carte img, #cd-candidats .carte .sans-affiche { width: 70px; height: 70px; display: flex; align-items: center; justify-content: center; font-size: 28px; }
 .pistes { white-space: pre-wrap; font: inherit; font-size: 13px; line-height: 1.6; margin: 8px 0 0; color: var(--texte); max-height: 360px; overflow: auto; }
 @media (max-width: 420px) {

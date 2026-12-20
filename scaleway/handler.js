@@ -1451,23 +1451,35 @@ function typeAlbum(rg) {
 // ----- Appels MusicBrainz, espacés d'au moins 1,1 s dans une même instance -----
 let dernierAppelMb = 0;
 const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
-async function musicbrainz(chemin, params = {}) {
-  const delai = dernierAppelMb + Number(env("MUSICBRAINZ_DELAI_MS", 1100)) - Date.now();
-  if (delai > 0) await attendre(delai);
-  dernierAppelMb = Date.now();
+// MusicBrainz limite à 1 requête par seconde et par adresse IP. Les fonctions Scaleway partagent leurs
+// adresses de sortie : un 503 peut donc arriver même en respectant le délai. On relance alors
+// automatiquement (après 2 s, 4 s, puis 8 s), sans dépasser l'échéance éventuelle de l'appelant.
+const MB_RELANCES = [2000, 4000, 8000];
+async function musicbrainz(chemin, params = {}, { echeance = Infinity } = {}) {
   const url = new URL(`https://musicbrainz.org/ws/2/${chemin}`);
   for (const [k, v] of Object.entries({ ...params, fmt: "json" })) url.searchParams.set(k, v);
-  const r = await fetch(url, {
-    headers: { "User-Agent": env("MUSICBRAINZ_UA", "MaVideotheque/1.0 ( https://github.com/austinien/videotheque )"), Accept: "application/json" },
-    signal: AbortSignal.timeout(10000),
-  });
-  if (r.status === 404) return null;
-  if (r.status === 503 || r.status === 429) throw new HttpError(503, "MusicBrainz est occupé, réessaie dans quelques secondes");
-  if (!r.ok) {
-    console.error("MusicBrainz", chemin.split("?")[0], r.status);
-    throw new HttpError(502, "MusicBrainz n'a pas répondu");
+  const echelle = Number(env("MUSICBRAINZ_DELAI_MS", 1100)) / 1100; // 0 dans les tests
+  for (let essai = 0; ; essai++) {
+    const delai = dernierAppelMb + Number(env("MUSICBRAINZ_DELAI_MS", 1100)) - Date.now();
+    if (delai > 0) await attendre(delai);
+    dernierAppelMb = Date.now();
+    const r = await fetch(url, {
+      headers: { "User-Agent": env("MUSICBRAINZ_UA", "MaVideotheque/1.0 ( https://github.com/austinien/videotheque )"), Accept: "application/json" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (r.status === 404) return null;
+    if (r.status === 503 || r.status === 429) {
+      const pause = MB_RELANCES[essai] * echelle;
+      if (essai >= MB_RELANCES.length || Date.now() + pause > echeance) throw new HttpError(503, "MusicBrainz est occupé, réessaie dans quelques secondes");
+      await attendre(pause);
+      continue;
+    }
+    if (!r.ok) {
+      console.error("MusicBrainz", chemin.split("?")[0], r.status);
+      throw new HttpError(502, "MusicBrainz n'a pas répondu");
+    }
+    return r.json();
   }
-  return r.json();
 }
 
 // Échappe un texte pour la syntaxe de recherche Lucene de MusicBrainz.
@@ -1509,15 +1521,20 @@ async function supportsDesExemplaires(exIds) {
 // ----- /musique-chercher -----
 // Recherche MusicBrainz : une ligne par album (release group), en gardant l'édition la plus pertinente,
 // de préférence un CD français. Renvoie [{ r, rg }].
-async function lignesMusicbrainz({ codeBarres, q, artiste }, limite = 8) {
+const VIDEO = /DVD|Blu-ray|VHS|HD-DVD|LaserDisc/i;
+const estVideo = (r) => (r.media || []).length > 0 && (r.media || []).every((m) => VIDEO.test(m.format || ""));
+async function lignesMusicbrainz({ codeBarres, q, artiste }, limite = 8, options = {}) {
   const parties = [];
   if (codeBarres) parties.push(`barcode:${codeBarres}`);
   else if (q) parties.push(`release:(${lucene(q)})`);
   if (artiste) parties.push(`artist:(${lucene(artiste)})`);
   if (!parties.length) return [];
-  const data = await musicbrainz("release", { query: parties.join(" AND "), limit: "25" });
+  const data = await musicbrainz("release", { query: parties.join(" AND "), limit: "25" }, options);
   const parRg = new Map();
-  for (const r of (data && data.releases) || []) {
+  const releases = (data && data.releases) || [];
+  // Les éditions vidéo (concert en DVD…) ne sont gardées que s'il n'y a rien d'autre.
+  const audio = releases.filter((r) => !estVideo(r));
+  for (const r of audio.length ? audio : releases) {
     const rg = r["release-group"];
     if (!rg || !MBID.test(rg.id || "")) continue;
     const bonus = (r.country === "FR" ? 2 : 0) + ((r.media || []).some((m) => /CD/.test(m.format || "")) ? 1 : 0);
@@ -1645,16 +1662,20 @@ async function analyserPhotoCd(session, corps) {
     .filter((d) => d.codeBarres || d.titre || d.artiste)
     .slice(0, CD_PHOTO_MAX);
 
-  // Séquentiel : MusicBrainz n'accepte qu'une requête par seconde.
+  // Séquentiel : MusicBrainz n'accepte qu'une requête par seconde. Au-delà de l'échéance, les disques
+  // restants sont renvoyés « à réessayer » : l'écran propose alors un bouton Réessayer (route musique-chercher).
+  const echeance = Date.now() + Number(env("CD_PHOTO_BUDGET_MS", 60000));
   const groupes = [];
   for (const d of disques) {
     let lignes = [];
     try {
-      if (d.codeBarres) lignes = await lignesMusicbrainz({ codeBarres: d.codeBarres }, 3);
+      const opt = { echeance };
+      if (Date.now() > echeance) throw new HttpError(503, "Pas eu le temps de chercher ce disque");
+      if (d.codeBarres) lignes = await lignesMusicbrainz({ codeBarres: d.codeBarres }, 3, opt);
       // code-barres inconnu ou absent : titre + artiste (sauf « Various Artists »), puis titre seul
       const artiste = d.artiste && !/^various artists$/i.test(d.artiste) ? d.artiste : "";
-      if (!lignes.length && (d.titre || artiste)) lignes = await lignesMusicbrainz({ q: d.titre || "", artiste }, 3);
-      if (!lignes.length && d.titre && artiste) lignes = await lignesMusicbrainz({ q: d.titre }, 3);
+      if (!lignes.length && (d.titre || artiste)) lignes = await lignesMusicbrainz({ q: d.titre || "", artiste }, 3, opt);
+      if (!lignes.length && d.titre && artiste) lignes = await lignesMusicbrainz({ q: d.titre }, 3, opt);
     } catch (e) {
       if (e instanceof HttpError && e.status === 503) d.erreur = e.message;
       else throw e;
