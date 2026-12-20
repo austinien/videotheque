@@ -421,7 +421,7 @@ const FA = {
   membre: "Membre", film: "Film", vu: "Vu", note: "Note personnelle /10", date: "Date de dernier visionnage",
   priorite: "À voir en priorité", revoir: "À revoir", commentaire: "Commentaire",
 };
-const RECO_FILMS_MAX = 3;
+const RECO_FILMS_MAX = 9; // l'interface en montre 3, puis « Afficher plus »
 const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.noteImdb, FF.resumeIa, FF.type, FF.realisateurs, FF.acteurs];
 // Notes publiques affichées sur les cartes (null si inconnues).
 const notesPubliques = (x) => ({
@@ -533,18 +533,18 @@ async function recommanderInterne(session, demande) {
 DEMANDE : ${demande}
 ${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des films de ce genre.\n` : ""}${exclus.size ? `Genres à éviter : ${[...exclus].join(", ")}.\n` : ""}
 Règles :
-- Choisis au maximum ${RECO_FILMS_MAX} films UNIQUEMENT dans la liste ci-dessous, du plus pertinent au moins pertinent, en renvoyant leur identifiant (rec…) exact.
+- Choisis jusqu'à ${RECO_FILMS_MAX} films UNIQUEMENT dans la liste ci-dessous, du plus pertinent au moins pertinent, en renvoyant leur identifiant (rec…) exact. Les 3 premiers sont affichés d'abord, les suivants sur « Afficher plus » : ne mets que des films qui correspondent vraiment, même s'il y en a moins.
 - Respecte d'abord la demande : genre, ambiance, durée, intensité. Un film qui ne correspond pas au genre demandé est un mauvais choix : mieux vaut en proposer moins.
 - Par défaut, privilégie les films que ${prenom} n'a pas vus (« non vu » = aucun avis enregistré). Un film déjà vu reste possible s'il veut le revoir ou si la demande le justifie.
 - Sers-toi des notes et commentaires pour comprendre ses goûts, sans citer les noms de champs.
 - raison : une seule phrase naturelle, en français, sans Markdown ni emoji, qui dit pourquoi ce film colle à la demande. Ne répète pas le titre, l'année ni la durée (ils sont affichés à côté). Ne recopie pas simplement les tags.
-- intro : une phrase courte, ou "" si rien à ajouter. Si aucun film ne convient vraiment, laisse choix vide et explique-le dans intro.
+- intro : une phrase courte qui n'annonce pas de nombre de films, ou "" si rien à ajouter. Si aucun film ne convient vraiment, laisse choix vide et explique-le dans intro.
 - N'invente aucune information.
 
 FILMS DISPONIBLES (identifiant | titre | durée | genres | ambiance | note | résumé | avis de ${prenom}) :
 ${catalogue}`;
 
-  const { resultat } = await openaiJson(env("OPENAI_MODELE_RECO", env("OPENAI_MODELE_TEXTE", "gpt-6-luna")), [{ type: "input_text", text: consigne }], "recommandation", SCHEMA_RECO, 800);
+  const { resultat } = await openaiJson(env("OPENAI_MODELE_RECO", env("OPENAI_MODELE_TEXTE", "gpt-6-luna")), [{ type: "input_text", text: consigne }], "recommandation", SCHEMA_RECO, 2000);
 
   const parId = new Map(candidats.map((f) => [f.id, f]));
   const choix = [];

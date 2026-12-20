@@ -159,7 +159,18 @@ test("avis : seulement ceux du membre de la session ; absence d'avis = non vu", 
   assert.doesNotMatch(consigne, /secret de Julien|Julien/);
 });
 
-test("identifiants inventés ou hors filtre ignorés, 3 films maximum", async () => {
+test("jusqu'à 9 films, dans l'ordre de l'IA", async () => {
+  // catalogue de 12 films d'action en plus
+  const ids = [];
+  for (let i = 0; i < 12; i++) { const id = ID("act" + "abcdefghijkl"[i]); ids.push(id); tables.FILMS[id] = { Titre: "Action " + i, Genres: [G_ACTION] }; }
+  reponseOpenAI = { intro: "", choix: ids.map((id) => ({ id, raison: "r" })) };
+  const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } }));
+  assert.deepEqual(r.films.map((f) => f.titre), Array.from({ length: 9 }, (_, i) => "Action " + i));
+  assert.match(appelsOpenAI[0].input[0].content[0].text, /jusqu'à 9 films/);
+  assert.equal(appelsOpenAI[0].text.format.schema.properties.choix.maxItems, 9);
+});
+
+test("identifiants inventés ou hors filtre ignorés, doublons retirés", async () => {
   reponseOpenAI = { intro: "", choix: [{ id: ID("invente"), raison: "x" }, { id: RING, raison: "x" }, { id: HEAT, raison: "ok" }, { id: HEAT, raison: "doublon" }] };
   const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } }));
   assert.deepEqual(r.films.map((f) => f.titre), ["Heat"]);
