@@ -24,6 +24,7 @@ const TMDB = {
   884: { id: 884, title: "Crash", original_title: "Crash", release_date: "1996-07-11", vote_count: 1500 },
   550001: { id: 550001, title: "Crash", original_title: "Crash", release_date: "2020-01-01", vote_count: 3000 },
   9989: { id: 9989, title: "Amour & Amnésie", original_title: "50 First Dates", release_date: "2004-02-13", vote_count: 6000 },
+  134000: { id: 134000, title: "Smitty", original_title: "Smitty", release_date: "2012-05-01", vote_count: 40 },
   157336: { id: 157336, title: "Interstellar", original_title: "Interstellar", release_date: "2014-11-05", vote_count: 30000 },
 };
 // même numéro que le film Alien (348) pour vérifier que films et séries ne se confondent pas
@@ -69,6 +70,15 @@ globalThis.fetch = async (input, opts = {}) => {
   }
   if (url.hostname === "api.themoviedb.org") {
     assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
+    if (url.pathname === "/3/search/collection")
+      return rep(200, { results: url.searchParams.get("query") === "kenshin" ? [{ id: 9001, name: "Kenshin - Saga" }] : [] });
+    if (url.pathname === "/3/collection/9001")
+      return rep(200, { parts: [
+        { id: 3, title: "Kenshin : La Fin de la légende", original_title: "るろうに剣心 伝説の最期編", release_date: "2014-09-13" },
+        { id: 1, title: "Kenshin le vagabond", original_title: "るろうに剣心", release_date: "2012-08-25" },
+        { id: 2, title: "Kenshin : Kyoto Inferno", original_title: "るろうに剣心 京都大火編", release_date: "2014-08-01" },
+        { id: 4, title: "Kenshin : The Beginning", original_title: "x", release_date: "" },
+      ] });
     if (url.pathname === "/3/search/tv")
       return rep(200, { results: url.searchParams.get("query").toLowerCase().includes("amériques") ? [TV[1001]] : [] });
     if (url.pathname === "/3/tv/1001") return rep(200, { ...TV[1001], overview: "Une famille traverse l'histoire de l'Amérique.", episode_run_time: [26], vote_average: 7.3, genres: [{ name: "Animation" }, { name: "Familial" }], created_by: [{ name: "Albert Barillé" }], credits: { cast: [{ name: "Roger Carel" }] } });
@@ -285,6 +295,26 @@ test("séries : import avec le Type Série, créateurs, et pas de confusion avec
   const r3 = await appel("importer", { elements: [{ tmdbId: 1001, media: "serie", support: "Blu-ray" }] });
   assert.equal(lire(r3).resultats[0].filmId, res.filmId);
   assert.equal((await appel("importer", { elements: [{ tmdbId: 1001, media: "jeu", support: "DVD" }] })).statusCode, 400);
+});
+
+test("analyse : titre raccourci si introuvable, coffret détaillé par la saga TMDb", async () => {
+  reponseVision = {
+    objets: [
+      { titre_lu: "SMITTY LE CHIEN", titre_probable: "Smitty le chien", titre_original: null, personnes: [], annee: null, type: "film", support: "DVD", coffret: null, edition: null, steelbook: false, confiance: "haute" },
+      { titre_lu: "Kenshin : la trilogie", titre_probable: "Kenshin : la trilogie", titre_original: null, personnes: [], annee: null, type: "coffret", support: "DVD", coffret: null, edition: "3 DVD", steelbook: false, confiance: "haute" },
+      { titre_lu: "Coffret mystère", titre_probable: "Coffret mystère", titre_original: null, personnes: [], annee: null, type: "coffret", support: "DVD", coffret: null, edition: null, steelbook: false, confiance: "basse" },
+    ],
+  };
+  const { elements } = lire(await appel("analyser-photo", { image: IMAGE }));
+  const [smitty, ...reste] = elements;
+  assert.equal(smitty.choix, 134000);
+  assert.equal(smitty.statut, "a_verifier");
+  const kenshin = reste.filter((e) => e.saga);
+  assert.deepEqual(kenshin.map((e) => e.choix), [1, 2, 3]); // ordre de sortie, film sans date écarté
+  assert.ok(kenshin.every((e) => e.media === "film" && e.coffret === "Kenshin : la trilogie" && e.edition === "3 DVD" && e.statut === "sur"));
+  const mystere = reste.at(-1);
+  assert.equal(mystere.statut, "a_identifier");
+  assert.deepEqual(_interne.raccourcis("Kenshin : la trilogie"), ["Kenshin"]);
 });
 
 test("similarité de titres tolérante aux accents et à la ponctuation", () => {
