@@ -180,7 +180,6 @@ function afficherRecommandation(r) {
   for (const f of r.films || []) {
     const infos = [f.annee, f.duree ? f.duree + " min" : null, f.serie ? "Série" : null].filter(Boolean).join(" · ");
     const badges = (f.genres || []).map((g) => el("span", { class: "badge", textContent: g }));
-    if (f.vu) badges.push(el("span", { class: "badge ok", textContent: "Déjà vu" }));
     const img = f.affiche ? el("img", { alt: "Affiche de " + f.titre, src: f.affiche, loading: "lazy" }) : el("div", { class: "sans-affiche", textContent: "🎬" });
     enfants.push(el("div", { class: "carte carte-reco" }, img,
       el("div", { class: "corps" },
@@ -189,11 +188,138 @@ function afficherRecommandation(r) {
         f.realisateurs && f.realisateurs.length ? el("div", { class: "lu", textContent: "De " + f.realisateurs.join(", ") }) : null,
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         el("div", {}, ...badges),
-        el("p", { class: "reco-raison", textContent: f.raison }))));
+        el("p", { class: "reco-raison", textContent: f.raison }),
+        blocFamille(f),
+        f.id ? blocAvis(f) : null)));
   }
   if (!enfants.length) enfants.push(el("p", { textContent: "Je n'ai rien trouvé qui corresponde, essaie autrement 🙂" }));
   zone.replaceChildren(...enfants);
 }
+
+// ---------- Avis (note de 1 à 10 + commentaire, le membre vient de la session côté serveur) ----------
+// Un bloc par film : affiche mon avis ou le bouton « J'ai vu ce film », et ouvre le formulaire sur place.
+let compteurAvis = 0;
+function aujourdhui() {
+  const d = new Date();
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+function dateFr(iso) {
+  const [a, m, j] = iso.split("-");
+  return j + "/" + m + "/" + a;
+}
+
+function blocAvis(film) {
+  const zone = el("div", { class: "avis" });
+  const afficher = () => {
+    const a = film.monAvis;
+    if (!a || !a.vu) {
+      const b = el("button", { type: "button", class: "secondaire petit", textContent: "👁️ J'ai vu ce film" });
+      b.addEventListener("click", () => formulaire());
+      zone.replaceChildren(b);
+      return;
+    }
+    const resume = el("div", { class: "mon-avis" },
+      el("strong", { textContent: "Toi" }),
+      el("span", { class: "badge ok", textContent: a.note ? a.note + "/10" : "Vu" }),
+      el("span", { class: "lu", textContent: a.date ? " le " + dateFr(a.date) : " de mémoire" }));
+    const modif = el("button", { type: "button", class: "discret petit", textContent: "Modifier mon avis" });
+    modif.addEventListener("click", () => formulaire());
+    zone.replaceChildren(resume, a.commentaire ? el("p", { class: "avis-commentaire", textContent: "« " + a.commentaire + " »" }) : null, modif);
+  };
+
+  const formulaire = () => {
+    const a = film.monAvis || {};
+    const n = ++compteurAvis;
+    let note = a.note || null;
+    const notes = el("div", { class: "notes", role: "radiogroup", "aria-label": "Ta note sur 10" });
+    const dessinerNotes = () => notes.querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(Number(b.value) === note)));
+    for (let i = 1; i <= 10; i++) {
+      const b = el("button", { type: "button", role: "radio", value: String(i), textContent: String(i) });
+      b.addEventListener("click", () => { note = i; dessinerNotes(); });
+      notes.append(b);
+    }
+    dessinerNotes();
+    const memoire = el("input", { type: "checkbox", id: "mem-" + n, checked: a.vu ? !a.date : false });
+    const date = el("input", { type: "date", "aria-label": "Date du visionnage", value: a.date || aujourdhui(), max: aujourdhui() });
+    const majDate = () => { date.hidden = memoire.checked; };
+    memoire.addEventListener("change", majDate);
+    majDate();
+    const commentaire = el("textarea", { maxLength: 1000, placeholder: "Ton commentaire (facultatif)", value: a.commentaire || "", "aria-label": "Commentaire" });
+    const msg = el("div", { class: "message", role: "status" });
+    const ok = el("button", { type: "button", class: "petit", textContent: "Enregistrer" });
+    const annuler = el("button", { type: "button", class: "secondaire petit", textContent: "Annuler" });
+    const retirer = a.vu ? el("button", { type: "button", class: "discret petit", textContent: "Je ne l'ai pas vu (retirer mon avis)" }) : null;
+
+    const envoyer = async (corps) => {
+      [ok, annuler, retirer].forEach((b) => b && (b.disabled = true));
+      msg.textContent = "";
+      try {
+        const r = await api("/avis", { methode: "POST", corps: { film: film.id, ...corps } });
+        film.monAvis = r.monAvis;
+        afficher();
+      } catch (e) {
+        msg.textContent = e.message;
+        [ok, annuler, retirer].forEach((b) => b && (b.disabled = false));
+      }
+    };
+    ok.addEventListener("click", () => {
+      if (!note) { msg.textContent = "Choisis une note de 1 à 10."; return; }
+      if (!memoire.checked && !date.value) { msg.textContent = "Indique la date, ou coche « de mémoire »."; return; }
+      envoyer({ note, commentaire: commentaire.value.trim(), date: memoire.checked ? null : date.value });
+    });
+    annuler.addEventListener("click", afficher);
+    if (retirer) retirer.addEventListener("click", () => envoyer({ supprimer: true }));
+
+    zone.replaceChildren(el("div", { class: "form-avis" },
+      el("div", { class: "lu", textContent: "Ta note" }), notes,
+      el("div", { class: "ligne" },
+        el("span", {}, memoire, " ", el("label", { htmlFor: "mem-" + n, textContent: "Vu il y a longtemps (de mémoire)" }))),
+      date, commentaire, msg,
+      el("div", { class: "ligne" }, ok, annuler), retirer));
+  };
+
+  afficher();
+  return zone;
+}
+
+// Avis des autres membres (lecture seule) : « Julien 8/10 · de mémoire · “commentaire” ».
+function blocFamille(film) {
+  const liste = film.avisFamille || [];
+  if (!liste.length) return null;
+  return el("ul", { class: "avis-famille", "aria-label": "Avis de la famille" },
+    ...liste.map((a) => el("li", {},
+      el("strong", { textContent: a.prenom }),
+      el("span", { class: "badge ok", textContent: a.note ? a.note + "/10" : "Vu" }),
+      el("span", { class: "lu", textContent: a.date ? "le " + dateFr(a.date) : "de mémoire" }),
+      a.commentaire ? el("div", { class: "avis-commentaire", textContent: "« " + a.commentaire + " »" }) : null)));
+}
+
+async function chercherFilmAvis() {
+  const q = $("titre-avis").value.trim();
+  if (q.length < 2) return message("msg-avis", "Tape au moins 2 lettres du titre.");
+  message("msg-avis", "");
+  $("btn-chercher-film").disabled = true;
+  try {
+    const r = await api("/chercher-film", { methode: "POST", corps: { q } });
+    if (!r.films.length) message("msg-avis", "Aucun film de la vidéothèque ne correspond.");
+    $("films-avis").replaceChildren(...r.films.map((f) => {
+      const img = f.affiche ? el("img", { alt: "Affiche de " + f.titre, src: f.affiche, loading: "lazy" }) : el("div", { class: "sans-affiche", textContent: "🎬" });
+      const infos = [f.annee, f.serie ? "Série" : null].filter(Boolean).join(" · ");
+      return el("div", { class: "carte carte-reco" }, img,
+        el("div", { class: "corps" },
+          el("div", { class: "reco-titre", textContent: f.titre }),
+          infos ? el("div", { class: "lu", textContent: infos }) : null,
+          blocFamille(f),
+          blocAvis(f)));
+    }));
+  } catch (e) {
+    message("msg-avis", e.message);
+  } finally {
+    $("btn-chercher-film").disabled = false;
+  }
+}
+$("btn-chercher-film").addEventListener("click", chercherFilmAvis);
+$("titre-avis").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); chercherFilmAvis(); } });
 
 // ---------- Compte ----------
 $("btn-deconnexion").addEventListener("click", () => deconnecterLocalement(""));
