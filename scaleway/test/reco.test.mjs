@@ -13,7 +13,7 @@ Object.assign(process.env, {
 });
 const { handle, _interne } = await import("../handler.js");
 
-let tables, appelsOpenAI, reponseOpenAI, appelsMake;
+let tables, appelsOpenAI, reponseOpenAI, appelsMake, appelsExternes = [], omdbQuotaApres = null;
 function evaluer(formule, id, f) {
   if (!formule) return true;
   if (formule === "AND(NOT({À enrichir}),NOT({À vérifier}))") return !f["À enrichir"] && !f["À vérifier"];
@@ -37,6 +37,19 @@ globalThis.fetch = async (input, opts = {}) => {
     const corps = JSON.parse(opts.body);
     appelsOpenAI.push(corps);
     return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(reponseOpenAI) }] }] });
+  }
+  if (url.hostname === "api.themoviedb.org") {
+    appelsExternes.push(url.pathname);
+    const m = /^\/3\/(movie|tv)\/(\d+)\/external_ids$/.exec(url.pathname);
+    const ids = { "movie/949": "tt0113277", "movie/76341": "tt1392190", "tv/1001": null };
+    const cle = m && `${m[1]}/${m[2]}`;
+    return cle in ids ? rep(200, { imdb_id: ids[cle] }) : rep(404, {});
+  }
+  if (url.hostname === "www.omdbapi.com") {
+    appelsExternes.push("omdb:" + url.searchParams.get("i"));
+    if (omdbQuotaApres !== null && omdbQuotaApres-- <= 0) return rep(401, { Response: "False", Error: "Request limit reached!" });
+    const notes = { tt0113277: { imdbRating: "8.3", Metascore: "76" }, tt1392190: { imdbRating: "8.1", Metascore: "N/A" } };
+    return rep(200, notes[url.searchParams.get("i")] ? { Response: "True", ...notes[url.searchParams.get("i")] } : { Response: "False", Error: "Incorrect IMDb ID." });
   }
   assert.equal(url.hostname, "api.airtable.com");
   const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
@@ -129,7 +142,7 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
   assert.deepEqual(r.films[0], {
     titre: "Heat", annee: 1995, duree: 170, serie: false, genres: ["Action", "Thriller"],
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
-    affiche: "https://dl.airtable.com/heat-large.jpg", id: HEAT, vu: false, monAvis: null,
+    affiche: "https://dl.airtable.com/heat-large.jpg", notes: { imdb: null, tmdb: null }, id: HEAT, vu: false, monAvis: null,
     avisFamille: [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }], raison: "R1",
   });
   assert.equal(r.films[1].acteurs[0], "Tom Hardy");
@@ -260,4 +273,57 @@ test("chercher-film : par titre (sans accents), avec mon avis", async () => {
   assert.equal(j.films[0].monAvis.commentaire, "secret de Julien");
   assert.deepEqual(j.films[0].avisFamille, []);
   assert.equal((await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "a" } })).statusCode, 400);
+});
+
+// ---------- Notes IMDb (OMDb) ----------
+test("notes IMDb : réservé à l'admin, clé OMDb nécessaire", async () => {
+  process.env.TMDB_TOKEN = "tmdb-test";
+  delete process.env.OMDB_API_KEY;
+  assert.equal((await appel("notes-imdb", { jeton: jetonPour(JULIEN) })).statusCode, 403);
+  assert.equal((await appel("notes-imdb", { jeton: jetonPour(TOM) })).statusCode, 503);
+});
+
+test("notes IMDb : ID IMDb via TMDb, notes via OMDb, puis affichées sur les cartes", async () => {
+  process.env.TMDB_TOKEN = "tmdb-test";
+  process.env.OMDB_API_KEY = "omdb-secret";
+  appelsExternes = [];
+  omdbQuotaApres = null;
+  Object.assign(tables.FILMS[HEAT], { "ID TMDb": 949 });
+  Object.assign(tables.FILMS[MADMAX], { "ID TMDb": 76341, "ID IMDb": "tt1392190" });
+  Object.assign(tables.FILMS[CRASH], { "Notes MAJ le": new Date().toISOString().slice(0, 10), "Note IMDb /10": 7 }); // récent : ignoré
+  const r = await appel("notes-imdb", { jeton: jetonPour(TOM) });
+  assert.equal(r.statusCode, 200, r.body);
+  const b = lire(r);
+  assert.equal(b.misAJour, 2);
+  assert.equal(b.restants, 0);
+  assert.equal(tables.FILMS[HEAT]["ID IMDb"], "tt0113277");
+  assert.equal(tables.FILMS[HEAT]["Note IMDb /10"], 8.3);
+  assert.equal(tables.FILMS[HEAT]["Note Metacritic /100"], 76);
+  assert.equal(tables.FILMS[MADMAX]["Note IMDb /10"], 8.1);
+  assert.equal(tables.FILMS[MADMAX]["Note Metacritic /100"], undefined);
+  assert.ok(tables.FILMS[RING]["Notes MAJ le"]); // sans ID TMDb : daté pour ne pas réessayer
+  assert.ok(!appelsExternes.includes("/3/movie/76341/external_ids")); // ID IMDb déjà connu
+  assert.ok(!appelsExternes.some((a) => a.includes("crash")));
+  assert.doesNotMatch(JSON.stringify(b), /omdb-secret/);
+
+  tables.FILMS[HEAT]["Note TMDb /10"] = 7.9;
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
+  const reco = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } }));
+  assert.deepEqual(reco.films[0].notes, { imdb: 8.3, tmdb: 7.9 });
+  assert.match(appelsOpenAI[0].input[0].content[0].text, /Heat \(1995\).*IMDb 8\.3\/10 \| TMDb 7\.9\/10/);
+  const c = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "mad max" } }));
+  assert.deepEqual(c.films[0].notes, { imdb: 8.1, tmdb: null });
+});
+
+test("notes IMDb : quota OMDb atteint, on s'arrête proprement", async () => {
+  process.env.TMDB_TOKEN = "tmdb-test";
+  process.env.OMDB_API_KEY = "omdb-secret";
+  Object.assign(tables.FILMS[HEAT], { "ID TMDb": 949 });
+  Object.assign(tables.FILMS[MADMAX], { "ID TMDb": 76341 });
+  omdbQuotaApres = 0;
+  const b = lire(await appel("notes-imdb", { jeton: jetonPour(TOM) }));
+  omdbQuotaApres = null;
+  assert.match(b.arret, /Quota OMDb/);
+  assert.equal(tables.FILMS[HEAT]["Notes MAJ le"], undefined); // sera repris demain
+  assert.ok(b.restants > 0);
 });
