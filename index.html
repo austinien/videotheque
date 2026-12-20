@@ -111,7 +111,11 @@
 
     <section id="bloc-ajout-cd" class="panneau" hidden>
       <h2>➕ Ajouter un CD</h2>
-      <p class="sous-titre">Tape le titre (et l'artiste), ou les chiffres du code-barres au dos du boîtier.</p>
+      <p class="sous-titre">Prends en photo le code-barres, la pochette ou une rangée de tranches. Ou tape le titre.</p>
+      <button id="btn-photo-cd" type="button">📸 Photo du CD</button>
+      <input id="camera-cd" type="file" accept="image/*" capture="environment" hidden>
+      <label for="photo-cd">Ou choisir une photo déjà prise</label>
+      <input id="photo-cd" type="file" accept="image/*">
       <label for="cd-titre">Titre ou code-barres</label>
       <input id="cd-titre" maxlength="120" placeholder="Ex. Les Marquises, ou 042281646721" autocomplete="off" enterkeyhint="search">
       <label for="cd-artiste">Artiste (facultatif)</label>

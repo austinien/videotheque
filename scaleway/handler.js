@@ -108,6 +108,8 @@ async function handle(event) {
     // CDthèque
     if (route === "musique-catalogue" && methode === "GET") return json(200, await catalogueMusique());
     if (route === "musique-chercher" && methode === "POST") return json(200, await chercherCd(session, lireCorps(event)));
+    if (route === "musique-analyser-photo" && methode === "POST")
+      return json(200, await analyserPhotoCd(session, lireCorps(event, PHOTO_CORPS_MAX)));
     if (route === "musique-importer" && methode === "POST") return json(200, await importerCd(session, lireCorps(event, 16384)));
 
     return json(404, { erreur: "Route inconnue" });
@@ -1381,9 +1383,10 @@ async function mettreAJourNotes(session) {
 // =====================================================================
 // GET  /musique-catalogue                    → tout le catalogue (tout membre connecté)
 // POST /musique-chercher { q, artiste? }      → candidats MusicBrainz (admin) ; q = titre ou code-barres
+// POST /musique-analyser-photo { image }      → disques lus par OpenAI (admin, quota photos partagé) + candidats MusicBrainz
 // POST /musique-importer { elements: [{ releaseId, support, emplacement?, edition?, doublon? }] } (admin)
 //      → relit MusicBrainz côté serveur, crée ARTISTES / ALBUM si besoin (dédoublonnage par ID MusicBrainz
-//        du « release group »), puis l'EXEMPLAIRE. N'utilise ni OpenAI ni TMDb : aucun coût.
+//        du « release group »), puis l'EXEMPLAIRE. Seule la lecture de photo utilise OpenAI (payant).
 // MusicBrainz : gratuit, sans clé, 1 requête par seconde et User-Agent identifiable obligatoires.
 
 const TABLE_ALBUMS = "ALBUMS";
@@ -1501,24 +1504,17 @@ async function supportsDesExemplaires(exIds) {
 }
 
 // ----- /musique-chercher -----
-async function chercherCd(session, corps) {
-  exigerAdmin(session);
-  const q = typeof corps.q === "string" ? corps.q.trim().slice(0, 120) : "";
-  const artiste = typeof corps.artiste === "string" ? corps.artiste.trim().slice(0, 120) : "";
-  const chiffres = q.replace(/[\s-]/g, "");
-  const codeBarres = /^\d{8,14}$/.test(chiffres) ? chiffres : null;
-  if (!codeBarres && q.length < 2 && artiste.length < 2) throw new HttpError(400, "Tape un titre, un artiste ou un code-barres");
-
+// Recherche MusicBrainz : une ligne par album (release group), en gardant l'édition la plus pertinente,
+// de préférence un CD français. Renvoie [{ r, rg }].
+async function lignesMusicbrainz({ codeBarres, q, artiste }, limite = 8) {
   const parties = [];
   if (codeBarres) parties.push(`barcode:${codeBarres}`);
   else if (q) parties.push(`release:(${lucene(q)})`);
   if (artiste) parties.push(`artist:(${lucene(artiste)})`);
+  if (!parties.length) return [];
   const data = await musicbrainz("release", { query: parties.join(" AND "), limit: "25" });
-  const releases = (data && data.releases) || [];
-
-  // Une ligne par album (release group), en gardant l'édition la plus pertinente, de préférence un CD français.
   const parRg = new Map();
-  for (const r of releases) {
+  for (const r of (data && data.releases) || []) {
     const rg = r["release-group"];
     if (!rg || !MBID.test(rg.id || "")) continue;
     const bonus = (r.country === "FR" ? 2 : 0) + ((r.media || []).some((m) => /CD/.test(m.format || "")) ? 1 : 0);
@@ -1527,14 +1523,17 @@ async function chercherCd(session, corps) {
     if (actuel && actuel.score >= score) continue;
     parRg.set(rg.id, { score, r, rg });
   }
-  const lignes = [...parRg.values()].sort((a, b) => b.score - a.score).slice(0, 8);
-  const existants = await albumsParMbid(lignes.map((l) => l.rg.id));
+  return [...parRg.values()].sort((a, b) => b.score - a.score).slice(0, limite);
+}
+
+// Transforme des lignes MusicBrainz en candidats pour l'écran, en signalant ce qui est déjà dans la CDthèque.
+// groupes : tableau de tableaux de lignes ; renvoie le même découpage.
+async function candidatsCd(groupes) {
+  const existants = await albumsParMbid(groupes.flat().map((l) => l.rg.id));
   const exIds = [...existants.values()].flatMap((v) => v.exIds);
   const exemplaires = exIds.length ? await supportsDesExemplaires(exIds) : new Map();
-
-  return {
-    codeBarres,
-    candidats: lignes.map(({ r, rg }) => {
+  return groupes.map((lignes) =>
+    lignes.map(({ r, rg }) => {
       const deja = existants.get(rg.id);
       return {
         releaseId: r.id,
@@ -1551,7 +1550,118 @@ async function chercherCd(session, corps) {
           ? { titre: deja.titre, exemplaires: deja.exIds.map((id) => exemplaires.get(id)).filter(Boolean) }
           : null,
       };
-    }),
+    })
+  );
+}
+
+const codeBarresDe = (v) => {
+  const chiffres = String(v || "").replace(/[\s-]/g, "");
+  return /^\d{8,14}$/.test(chiffres) ? chiffres : null;
+};
+
+async function chercherCd(session, corps) {
+  exigerAdmin(session);
+  const q = typeof corps.q === "string" ? corps.q.trim().slice(0, 120) : "";
+  const artiste = typeof corps.artiste === "string" ? corps.artiste.trim().slice(0, 120) : "";
+  const codeBarres = codeBarresDe(q);
+  if (!codeBarres && q.length < 2 && artiste.length < 2) throw new HttpError(400, "Tape un titre, un artiste ou un code-barres");
+  const lignes = await lignesMusicbrainz({ codeBarres, q, artiste });
+  const [candidats] = await candidatsCd([lignes]);
+  return { codeBarres, candidats };
+}
+
+// ----- /musique-analyser-photo : pochette, dos du boîtier ou tranches, lus par OpenAI -----
+// Même quota journalier que les photos de films (compteur partagé). N'écrit rien dans Airtable.
+const CD_PHOTO_MAX = 15; // disques retenus par photo (chaque disque = 1 appel MusicBrainz, à 1 par seconde)
+const SCHEMA_PHOTO_CD = {
+  type: "object",
+  additionalProperties: false,
+  required: ["disques"],
+  properties: {
+    disques: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["titre", "artiste", "code_barres", "support", "confiance"],
+        properties: {
+          titre: { type: ["string", "null"] },
+          artiste: { type: ["string", "null"] },
+          code_barres: { type: ["string", "null"] },
+          support: { type: "string", enum: [...SUPPORTS_MUSIQUE, "inconnu"] },
+          confiance: { type: "string", enum: ["haute", "moyenne", "basse"] },
+        },
+      },
+    },
+  },
+};
+const CONSIGNE_PHOTO_CD = `Tu reçois la photo d'un ou plusieurs disques de musique (CD, vinyles, coffrets) : pochette de face, dos du boîtier avec code-barres, ou une étagère vue par les tranches.
+Les boîtiers peuvent être debout, couchés ou à l'envers : lis le texte dans tous les sens.
+Liste chaque disque dont tu peux lire le titre de l'album ou le code-barres, de gauche à droite puis de haut en bas.
+- titre : le titre de l'album tel qu'on le chercherait sur MusicBrainz, sans le nom de l'artiste ; null si illisible. Corrige les fautes de lecture évidentes, n'invente rien.
+- artiste : l'artiste ou le groupe principal ; « Various Artists » pour une compilation multi-artistes ; null si illisible.
+- code_barres : seulement si les chiffres sous le code-barres sont nettement lisibles (8 à 14 chiffres, sans espaces), sinon null. Ne devine jamais un chiffre.
+- support : CD, Vinyle, Coffret CD (plusieurs CD dans un même coffret), Cassette, SACD, ou "inconnu".
+- confiance : haute si titre et artiste sont nets, basse si tu devines.
+Ignore les disques coupés au bord de la photo dont tu ne lis rien d'utile, les noms de maisons de disques et les numéros de catalogue. Ne compte qu'une fois un même disque.`;
+
+async function analyserPhotoCd(session, corps) {
+  exigerAdmin(session);
+  const image = corps.image;
+  if (typeof image !== "string" || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image))
+    throw new HttpError(400, "Image invalide (JPEG, PNG ou WebP attendu)");
+  if (image.length > PHOTO_IMAGE_MAX) throw new HttpError(413, "Photo trop lourde, réduis-la");
+  if (!env("OPENAI_API_KEY")) throw new HttpError(503, "Lecture de photo non configurée (OpenAI)");
+
+  // Quota avant tout appel payant (même compteur que les photos de films).
+  const jour = new Date().toISOString().slice(0, 10);
+  const cle = `photo:total:${jour}`;
+  const compteur = await lireCompteur(cle, 24 * HEURE);
+  if (compteur.nombre >= Number(env("PHOTOS_QUOTA_JOUR", 30))) throw new HttpError(429, "Quota de photos du jour atteint");
+  await incrementerCompteur(cle, compteur);
+
+  const { resultat, usage } = await openaiJson(
+    env("OPENAI_MODELE_VISION", "gpt-6.1-terra"),
+    [
+      { type: "input_text", text: CONSIGNE_PHOTO_CD },
+      { type: "input_image", image_url: image, detail: "high" },
+    ],
+    "disques",
+    SCHEMA_PHOTO_CD,
+    3000
+  );
+  const texte = (v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 120) : null);
+  const disques = (Array.isArray(resultat.disques) ? resultat.disques : [])
+    .map((d) => ({
+      titre: texte(d.titre),
+      artiste: texte(d.artiste),
+      codeBarres: codeBarresDe(d.code_barres),
+      support: SUPPORTS_MUSIQUE.includes(d.support) ? d.support : null,
+      confiance: ["haute", "moyenne", "basse"].includes(d.confiance) ? d.confiance : "basse",
+    }))
+    .filter((d) => d.codeBarres || d.titre || d.artiste)
+    .slice(0, CD_PHOTO_MAX);
+
+  // Séquentiel : MusicBrainz n'accepte qu'une requête par seconde.
+  const groupes = [];
+  for (const d of disques) {
+    let lignes = [];
+    try {
+      if (d.codeBarres) lignes = await lignesMusicbrainz({ codeBarres: d.codeBarres }, 3);
+      // code-barres inconnu ou absent : titre + artiste (sauf « Various Artists »), puis titre seul
+      const artiste = d.artiste && !/^various artists$/i.test(d.artiste) ? d.artiste : "";
+      if (!lignes.length && (d.titre || artiste)) lignes = await lignesMusicbrainz({ q: d.titre || "", artiste }, 3);
+      if (!lignes.length && d.titre && artiste) lignes = await lignesMusicbrainz({ q: d.titre }, 3);
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 503) d.erreur = e.message;
+      else throw e;
+    }
+    groupes.push(lignes);
+  }
+  const candidats = await candidatsCd(groupes);
+  return {
+    disques: disques.map((d, i) => ({ lu: { titre: d.titre, artiste: d.artiste, codeBarres: d.codeBarres }, support: d.support, confiance: d.confiance, erreur: d.erreur || null, candidats: candidats[i] })),
+    jetons: usage ? { entree: usage.input_tokens || 0, sortie: usage.output_tokens || 0 } : null,
   };
 }
 

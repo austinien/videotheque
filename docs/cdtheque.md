@@ -1,5 +1,9 @@
 # CDthèque : onglet Musique — mise en place
 
+Historique :
+- 20 déc. 2026, PR 15 : catalogue et ajout par titre ou code-barres tapé. Déployé et fusionné.
+- PR suivante : ajout par photo (code-barres, pochette, tranches). Demande un nouveau déploiement Scaleway.
+
 Statut : **code testé localement**. La fonction Scaleway a des tests automatisés, avec MusicBrainz et Airtable simulés. L'écran a été testé dans un navigateur, en clair et en sombre, avec une API simulée. **Rien n'est déployé, et aucun appel réel à MusicBrainz n'a encore été fait** : le format des réponses vient de la documentation MusicBrainz et reste à confirmer au premier essai.
 
 Les **tables Airtable sont déjà créées** (20 déc. 2026). Les tables films (FILMS, EXEMPLAIRES, PERSONNES, GENRES, AVIS) ne sont pas touchées.
@@ -15,6 +19,10 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
   - un tri par artiste, album, année ou date d'ajout.
   
   Toucher un album montre ses pistes, son label et sa durée.
+- **Photo du CD** (Admin seulement) :
+  - Si le téléphone sait lire les codes-barres (Chrome sur Android), il le lit lui-même, gratuitement, puis MusicBrainz est interrogé.
+  - Sinon (iPhone, code-barres absent ou inconnu), la photo est envoyée à OpenAI (`store: false`), qui lit le titre, l'artiste et le code-barres s'il est net. Ça marche pour une pochette, le dos d'un boîtier ou une rangée de tranches (15 disques maximum par photo). Pour chaque disque, MusicBrainz propose jusqu'à 3 albums.
+  - La photo n'est stockée nulle part. Rien n'est écrit dans Airtable avant le clic sur « Ajouter ».
 - **Ajouter un CD** (Admin seulement) : on tape un titre (avec l'artiste si besoin) ou les chiffres du code-barres. MusicBrainz propose jusqu'à 8 albums, avec leur pochette, en privilégiant une édition CD française. Il signale aussi ce qui est déjà dans la CDthèque. Un clic sur « Ajouter » crée l'album et son exemplaire.
 - Doublons :
   - un album est reconnu par son ID MusicBrainz de « release group » (toutes ses éditions confondues) ;
@@ -38,6 +46,7 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
 |---|---|---|
 | `GET /musique-catalogue` | tout membre connecté | Non |
 | `POST /musique-chercher` `{q, artiste?}` | Admin | Non |
+| `POST /musique-analyser-photo` `{image}` | Admin | Non (seulement le compteur de quota) |
 | `POST /musique-importer` `{elements:[{releaseId, support, emplacement?, edition?, doublon?}]}` | Admin | Oui : ARTISTES, ALBUMS (si nouveau), EXEMPLAIRES_MUSIQUE |
 
 Le serveur relit MusicBrainz lui-même à l'import : il ne fait pas confiance aux données du navigateur. Il respecte la limite de MusicBrainz (1 requête par seconde) et envoie un User-Agent identifiable, comme MusicBrainz l'exige. L'import est limité à 10 albums par appel.
@@ -45,7 +54,8 @@ Le serveur relit MusicBrainz lui-même à l'import : il ne fait pas confiance au
 ## Coûts
 
 - MusicBrainz et Cover Art Archive : gratuits.
-- Aucun appel OpenAI ni TMDb dans cette étape.
+- Recherche par titre ou code-barres tapé, et code-barres lu par le téléphone : aucun appel OpenAI.
+- Lecture de photo par OpenAI : même modèle (`OPENAI_MODELE_VISION`) et **même quota journalier** (`PHOTOS_QUOTA_JOUR`, compteur partagé avec les photos de films). Le nombre de jetons s'affiche à l'écran.
 - Airtable : 1 album = 1 à 3 enregistrements (album, exemplaire, artiste s'il est nouveau). Pense à la limite d'enregistrements de ton offre.
 
 ## Mise en place (écran par écran, avec captures si l'interface diffère)
@@ -81,6 +91,4 @@ cd scaleway && npm test
 
 ## Étapes suivantes (proposées, pas faites)
 
-1. Import par photo de tranches de CD : même chaîne que les films, avec la lecture OpenAI puis la recherche MusicBrainz.
-2. Recherche en langage naturel (« un truc calme pour un dîner ») : tags et résumé IA à l'ajout, puis recommandation comme pour les films.
-3. Lecture du code-barres avec l'appareil photo, sur les navigateurs qui le permettent.
+1. Recherche en langage naturel (« un truc calme pour un dîner ») : tags et résumé IA à l'ajout, puis recommandation comme pour les films.

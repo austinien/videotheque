@@ -9,6 +9,8 @@ Object.assign(process.env, {
   AIRTABLE_TOKEN: "patTEST",
   SESSION_SECRET: "s".repeat(40),
   MUSICBRAINZ_DELAI_MS: "0",
+  OPENAI_API_KEY: "sk-test-secret",
+  PHOTOS_QUOTA_JOUR: "2",
 });
 const { handle, _interne } = await import("../handler.js");
 
@@ -41,7 +43,7 @@ const RELEASES = {
   },
 };
 
-let tables, appelsMb;
+let tables, appelsMb, appelsOpenAI, reponseVision;
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
 function evaluer(formule, id, f) {
@@ -57,14 +59,20 @@ function evaluer(formule, id, f) {
 globalThis.fetch = async (input, opts = {}) => {
   const url = new URL(String(input));
   const rep = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  if (url.hostname === "api.openai.com") {
+    assert.equal(opts.headers.Authorization, "Bearer sk-test-secret");
+    appelsOpenAI.push(JSON.parse(opts.body));
+    return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(reponseVision) }] }], usage: { input_tokens: 1200, output_tokens: 100 } });
+  }
   if (url.hostname === "musicbrainz.org") {
     assert.match(opts.headers["User-Agent"], /MaVideotheque/);
     assert.equal(url.searchParams.get("fmt"), "json");
     appelsMb.push(url.pathname + "?" + url.searchParams.toString());
     if (url.pathname === "/ws/2/release") {
-      const q = url.searchParams.get("query");
+      const q = url.searchParams.get("query").toLowerCase();
       if (q === "barcode:042281646721") return rep(200, { releases: [{ ...RELEASES[REL_BREL_FR], score: 100 }] });
       if (q.includes("marquises")) return rep(200, { releases: [{ ...RELEASES[REL_BREL_DE], score: 100 }, { ...RELEASES[REL_BREL_FR], score: 99 }] });
+      if (q === "barcode:3700000000000") return rep(200, { releases: [] });
       if (q.includes("bleu")) return rep(200, { releases: [{ ...RELEASES[REL_BO], score: 90 }] });
       return rep(200, { releases: [] });
     }
@@ -84,6 +92,7 @@ globalThis.fetch = async (input, opts = {}) => {
     const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
     return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, createdTime: "2026-12-20T10:00:00.000Z", fields: structuredClone(fields) })) });
   }
+  if (meth === "PATCH") { Object.assign(t[id], JSON.parse(opts.body).fields); return rep(200, { id, fields: t[id] }); }
   if (meth === "POST") {
     const { fields } = JSON.parse(opts.body);
     const nid = nouvelId();
@@ -97,7 +106,12 @@ globalThis.fetch = async (input, opts = {}) => {
 
 let TOM, JULIEN;
 beforeEach(() => {
-  appelsMb = [];
+  appelsMb = []; appelsOpenAI = [];
+  reponseVision = { disques: [
+    { titre: "Les Marquises", artiste: "Jacques Brel", code_barres: "0 42281 64672 1", support: "CD", confiance: "haute" },
+    { titre: "Le Grand Bleu", artiste: "Various Artists", code_barres: "3700000000000", support: "Coffret CD", confiance: "basse" },
+    { titre: null, artiste: null, code_barres: null, support: "inconnu", confiance: "basse" },
+  ] };
   TOM = nouvelId(); JULIEN = nouvelId();
   tables = {
     ACCES: {
@@ -217,4 +231,37 @@ test("utilitaires : genres, type, échappement Lucene", () => {
   assert.equal(_interne.typeAlbum({ "primary-type": "Album", "secondary-types": ["Compilation"] }), "Compilation");
   assert.equal(_interne.typeAlbum({ "primary-type": "EP" }), "Single / EP");
   assert.equal(_interne.lucene('AC/DC: "Back"'), 'AC\\/DC\\: \\"Back\\"');
+});
+
+const IMAGE = "data:image/jpeg;base64," + Buffer.from("faux jpeg").toString("base64");
+
+test("photo : lue par OpenAI, code-barres d'abord, puis titre ; rien écrit dans les tables", async () => {
+  assert.equal((await appel("musique-analyser-photo", { image: IMAGE }, JULIEN)).statusCode, 403);
+  assert.equal(appelsOpenAI.length, 0);
+  const r = await appel("musique-analyser-photo", { image: IMAGE });
+  assert.equal(r.statusCode, 200);
+  const { disques, jetons } = lire(r);
+  assert.equal(disques.length, 2); // le disque illisible est écarté
+  assert.equal(disques[0].lu.codeBarres, "042281646721");
+  assert.equal(disques[0].candidats[0].releaseId, REL_BREL_FR);
+  // code-barres inconnu → recherche par titre, sans « Various Artists » comme artiste
+  assert.equal(disques[1].candidats[0].releaseId, REL_BO);
+  assert.equal(disques[1].support, "Coffret CD");
+  assert.ok(appelsMb.some((u) => u.includes("query=release%3A%28Le+Grand+Bleu%29&")));
+  assert.ok(!appelsMb.some((u) => /Various/.test(u)));
+  assert.deepEqual(jetons, { entree: 1200, sortie: 100 });
+  assert.equal(appelsOpenAI[0].store, false);
+  assert.equal(appelsOpenAI[0].text.format.name, "disques");
+  assert.equal(Object.keys(tables.ALBUMS).length, 0);
+  assert.equal(Object.keys(tables.EXEMPLAIRES_MUSIQUE).length, 0);
+});
+
+test("photo : quota journalier vérifié avant OpenAI, image invalide refusée", async () => {
+  assert.equal((await appel("musique-analyser-photo", { image: "pas une image" })).statusCode, 400);
+  reponseVision = { disques: [] };
+  assert.equal((await appel("musique-analyser-photo", { image: IMAGE })).statusCode, 200);
+  assert.equal((await appel("musique-analyser-photo", { image: IMAGE })).statusCode, 200);
+  const r = await appel("musique-analyser-photo", { image: IMAGE });
+  assert.equal(r.statusCode, 429);
+  assert.equal(appelsOpenAI.length, 2);
 });
