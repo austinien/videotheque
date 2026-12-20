@@ -716,7 +716,7 @@ $("cd-support").replaceChildren(...SUPPORTS_MUSIQUE.map((s) => el("option", { va
 // MusicBrainz est interrogé depuis le navigateur : il limite à 1 requête par seconde et par adresse IP,
 // et celles de Scaleway sont partagées avec d'autres clients (d'où les « MusicBrainz est occupé »).
 // La fonction Scaleway ne fait plus que trier les résultats et écrire dans Airtable. Si MusicBrainz
-// ne répond pas au navigateur, on repasse par le serveur comme avant.
+// ne répond pas ou ne connaît pas le disque, le serveur cherche sur Deezer.
 const MB = "https://musicbrainz.org/ws/2/";
 const attendreMs = (ms) => new Promise((r) => setTimeout(r, ms));
 let fileMb = Promise.resolve();
@@ -729,7 +729,15 @@ function mbNavigateur(chemin, params = {}) {
       const attente = dernierMb + 1100 - Date.now();
       if (attente > 0) await attendreMs(attente);
       dernierMb = Date.now();
-      const r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+      let r;
+      try {
+        r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+      } catch (e) {
+        // Un refus de MusicBrainz arrive parfois sans en-tête CORS : le navigateur le voit comme une erreur réseau.
+        if (!relance) throw e;
+        await attendreMs(relance);
+        continue;
+      }
       if (r.status === 404) return null;
       if ((r.status === 503 || r.status === 429) && relance) { await attendreMs(relance); continue; }
       if (!r.ok) throw new Error("MusicBrainz " + r.status);
@@ -778,36 +786,36 @@ async function releasesDisque(lu) {
   return rel;
 }
 
-// Secours : la recherche par le serveur, comme avant.
-async function candidatsServeur(lu) {
-  if (lu.codeBarres && !lu.titre) return (await api("/musique-chercher", { methode: "POST", corps: { q: lu.codeBarres } })).candidats;
-  const corps = { q: lu.titre || "", artiste: artisteUtile(lu.artiste) };
-  let r = await api("/musique-chercher", { methode: "POST", corps });
-  if (!r.candidats.length && corps.artiste && corps.q) r = await api("/musique-chercher", { methode: "POST", corps: { q: corps.q } });
-  return r.candidats;
-}
-
-// Cherche plusieurs disques : MusicBrainz par le navigateur, puis un seul appel au serveur pour tout trier
-// et repérer ce qui est déjà dans la CDthèque. Renvoie [{ candidats, erreur }] dans l'ordre.
+// Cherche plusieurs disques : MusicBrainz par le navigateur, puis le serveur trie et repère ce qui est déjà
+// dans la CDthèque (un seul appel). Les disques que MusicBrainz ne trouve pas, ou quand il ne répond pas,
+// sont cherchés sur Deezer par le serveur (un seul appel aussi). Renvoie [{ candidats, erreur }] dans l'ordre.
 async function chercherDisques(lus, limite = 3, suivi = () => {}) {
   const res = lus.map(() => ({ candidats: [], erreur: null }));
-  const groupes = [], index = [];
+  const groupes = [], index = [], pourDeezer = [];
   for (const [i, lu] of lus.entries()) {
     suivi(i);
     try {
-      groupes.push(await releasesDisque(lu));
-      index.push(i);
+      const rel = await releasesDisque(lu);
+      if (rel.length) {
+        groupes.push(rel);
+        index.push(i);
+      } else pourDeezer.push(i);
     } catch {
-      try {
-        res[i].candidats = await candidatsServeur(lu);
-      } catch (e) {
-        res[i].erreur = e.message;
-      }
+      pourDeezer.push(i);
     }
   }
   for (let k = 0; k < groupes.length; k += 20) {
     const { groupes: c } = await api("/musique-candidats", { methode: "POST", corps: { groupes: groupes.slice(k, k + 20), limite } });
     c.forEach((cands, j) => { res[index[k + j]].candidats = cands; });
+  }
+  for (let k = 0; k < pourDeezer.length; k += 20) {
+    const paquet = pourDeezer.slice(k, k + 20);
+    try {
+      const { disques } = await api("/musique-deezer", { methode: "POST", corps: { disques: paquet.map((i) => lus[i]) } });
+      disques.forEach((d, j) => { res[paquet[j]].candidats = d.candidats; res[paquet[j]].erreur = d.erreur; });
+    } catch (e) {
+      for (const i of paquet) res[i].erreur = e.message;
+    }
   }
   return res;
 }
@@ -815,6 +823,7 @@ async function chercherDisques(lus, limite = 3, suivi = () => {}) {
 // Élément d'import avec la fiche complète lue par le navigateur (sinon le serveur la relit lui-même).
 async function elementImport(releaseId, support, extra = {}) {
   const e = { releaseId, support, ...extra };
+  if (releaseId.startsWith("dz:")) return e; // fiche Deezer : lue par le serveur
   try {
     const r = await mbNavigateur("release/" + releaseId, { inc: "artist-credits labels recordings release-groups genres" });
     if (!r) return e;
@@ -843,7 +852,7 @@ async function chercherCd() {
     const [res] = await chercherDisques([codeBarres ? { codeBarres } : { titre: q, artiste }], 8);
     if (res.erreur) return message("msg-cd", res.erreur);
     const r = { codeBarres, candidats: res.candidats };
-    if (!r.candidats.length) return message("msg-cd", r.codeBarres ? "Ce code-barres n'est pas connu de MusicBrainz. Essaie avec le titre et l'artiste." : "Rien trouvé. Vérifie l'orthographe ou essaie sans l'artiste.");
+    if (!r.candidats.length) return message("msg-cd", r.codeBarres ? "Ce code-barres n'est connu ni de MusicBrainz ni de Deezer. Essaie avec le titre et l'artiste." : "Rien trouvé. Vérifie l'orthographe ou essaie sans l'artiste.");
     message("msg-cd", "");
     $("cd-candidats").replaceChildren(...r.candidats.map(carteCandidatCd));
   } catch (e) {
@@ -947,7 +956,7 @@ async function reessayerLigne(ligne, bouton) {
   try {
     const [r] = await chercherDisques([ligne.lu]);
     ligne.candidats = r.candidats;
-    ligne.erreur = r.erreur || (r.candidats.length ? null : "Toujours rien sur MusicBrainz : tape le titre plus haut.");
+    ligne.erreur = r.erreur || (r.candidats.length ? null : "Toujours rien sur MusicBrainz ni Deezer : tape le titre plus haut.");
     choisirParDefaut(ligne);
   } catch (e) {
     ligne.erreur = e.message;
@@ -987,7 +996,7 @@ function dessinerLignesCd() {
       support.addEventListener("change", () => { ligne.support = support.value; });
       enfants.push(support, ...ligne.candidats.map((c) => carteChoixCd(ligne, c)));
     } else {
-      enfants.push(el("div", { class: "lu", textContent: ligne.erreur || "Aucun album trouvé sur MusicBrainz." }));
+      enfants.push(el("div", { class: "lu", textContent: ligne.erreur || "Aucun album trouvé sur MusicBrainz ni Deezer." }));
       const bouton = el("button", { type: "button", class: "petit secondaire", textContent: "🔁 Réessayer" });
       bouton.addEventListener("click", () => reessayerLigne(ligne, bouton));
       enfants.push(bouton);

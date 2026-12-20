@@ -108,6 +108,7 @@ async function handle(event) {
     // CDthèque
     if (route === "musique-catalogue" && methode === "GET") return json(200, await catalogueMusique());
     if (route === "musique-chercher" && methode === "POST") return json(200, await chercherCd(session, lireCorps(event)));
+    if (route === "musique-deezer" && methode === "POST") return json(200, await chercherDeezer(session, lireCorps(event, 16384)));
     if (route === "musique-candidats" && methode === "POST") return json(200, await candidatsDepuisNavigateur(session, lireCorps(event, MB_CORPS_MAX)));
     if (route === "musique-analyser-photo" && methode === "POST")
       return json(200, await analyserPhotoCd(session, lireCorps(event, PHOTO_CORPS_MAX)));
@@ -1492,7 +1493,7 @@ const TABLE_EX_MUSIQUE = "EXEMPLAIRES_MUSIQUE";
 const FAL = {
   titre: "Titre", artistes: "Artistes", annee: "Année", pochette: "Pochette", genres: "Genres", type: "Type",
   label: "Label", pistes: "Pistes", duree: "Durée", tags: "Tags / ambiance", resumeIa: "Résumé IA",
-  idMb: "ID MusicBrainz", aVerifier: "À vérifier", exemplaires: "Exemplaires",
+  idMb: "ID MusicBrainz", idDeezer: "ID Deezer", aVerifier: "À vérifier", exemplaires: "Exemplaires",
 };
 const FAR = { nom: "Nom", idMb: "ID MusicBrainz" };
 const FEM = {
@@ -1503,6 +1504,9 @@ const SUPPORTS_MUSIQUE = ["CD", "Vinyle", "Coffret CD", "Cassette", "SACD"]; // 
 const IMPORT_CD_MAX = 10; // 1 à 2 appels MusicBrainz par album, à 1 par seconde
 const MBID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ARTISTES_DIVERS = "89ad4ac3-39f7-470e-963a-56509c546377"; // « Various Artists » chez MusicBrainz
+// Albums trouvés par Deezer (secours quand MusicBrainz ne connaît pas le disque ou ne répond pas) : « dz:123456 ».
+const DEEZER_ID = /^dz:(\d{1,15})$/;
+const cleAlbumValide = (c) => MBID.test(c || "") || DEEZER_ID.test(c || "");
 
 // Genres MusicBrainz (anglais, très détaillés) → options du champ Genres d'ALBUMS. Le reste est ignoré.
 const GENRES_MUSIQUE = [
@@ -1511,14 +1515,14 @@ const GENRES_MUSIQUE = [
   [/soul|r&b|rhythm and blues|funk|motown/, "Soul / R&B"],
   [/blues/, "Blues"],
   [/jazz|swing|bebop/, "Jazz"],
-  [/classical|baroque|opera|symphon|romantic|chamber|choral/, "Classique"],
-  [/soundtrack|film score|score/, "Bande originale"],
-  [/children/, "Enfants"],
-  [/chanson|variété|french pop/, "Chanson française"],
-  [/electro|house|techno|trance|ambient|drum and bass|dance|disco|synth/, "Électronique"],
+  [/classical|classique|baroque|opera|opéra|symphon|romantic|chamber|choral/, "Classique"],
+  [/soundtrack|film score|score|films\/jeux|bandes? originales?/, "Bande originale"],
+  [/children|jeunesse|enfant/, "Enfants"],
+  [/chanson|variété française|french pop/, "Chanson française"],
+  [/electro|électro|house|techno|trance|ambient|drum and bass|dance|disco|synth/, "Électronique"],
   [/reggae|ska|dub\b/, "Reggae"],
   [/folk|country|bluegrass|singer-songwriter/, "Folk"],
-  [/world|latin|african|afro|bossa|salsa|celtic|flamenco|fado|samba/, "Musiques du monde"],
+  [/world|latin|african|africaine|afro|bossa|salsa|celtic|flamenco|fado|samba|musiques? du monde|brésil/, "Musiques du monde"],
   [/rock|punk|grunge|indie|alternative|new wave|britpop/, "Rock"],
   [/pop/, "Pop"],
 ];
@@ -1590,14 +1594,19 @@ function formatDisques(media) {
   return [...n].map(([f, k]) => (k > 1 ? `${k} × ${f}` : f)).join(" + ");
 }
 
-// Albums déjà présents : Map(ID release group → { albumId, titre, exIds }).
+// Albums déjà présents : Map(clé → { albumId, titre, exIds }). Clé = ID release group MusicBrainz ou « dz:<ID Deezer> ».
+const conditionCle = (c) => (DEEZER_ID.test(c) ? `{${FAL.idDeezer}}=${chaineFormule(c.slice(3))}` : `{${FAL.idMb}}=${chaineFormule(c)}`);
 async function albumsParMbid(ids) {
   const res = new Map();
-  const uniques = [...new Set(ids.filter((id) => MBID.test(id)))];
+  const uniques = [...new Set(ids.filter(cleAlbumValide))];
   for (let i = 0; i < uniques.length; i += 30) {
     const lot = uniques.slice(i, i + 30);
-    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map((id) => `{${FAL.idMb}}=${chaineFormule(id)}`)), [FAL.titre, FAL.idMb, FAL.exemplaires], baseMusique());
-    for (const r of recs) res.set(r.fields[FAL.idMb], { albumId: r.id, titre: r.fields[FAL.titre], exIds: r.fields[FAL.exemplaires] || [] });
+    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map(conditionCle)), [FAL.titre, FAL.idMb, FAL.idDeezer, FAL.exemplaires], baseMusique());
+    for (const r of recs) {
+      const v = { albumId: r.id, titre: r.fields[FAL.titre], exIds: r.fields[FAL.exemplaires] || [] };
+      if (r.fields[FAL.idMb]) res.set(r.fields[FAL.idMb], v);
+      if (r.fields[FAL.idDeezer]) res.set("dz:" + r.fields[FAL.idDeezer], v);
+    }
   }
   return res;
 }
@@ -1740,6 +1749,126 @@ async function candidatsDepuisNavigateur(session, corps) {
   return { groupes: await candidatsCd(groupes) };
 }
 
+// ----- Deezer : secours gratuit et sans clé, bien fourni en albums français (pochettes, pistes, label) -----
+// Limite : 50 requêtes par 5 secondes. Appelé par le serveur, car Deezer n'autorise pas les navigateurs (CORS).
+async function deezer(chemin, params = {}) {
+  const url = new URL(`https://api.deezer.com/${chemin}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  const r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) {
+    console.error("Deezer", chemin.split("/")[0], r.status);
+    throw new HttpError(502, "Deezer n'a pas répondu");
+  }
+  const d = await r.json();
+  if (d && d.error) {
+    if (d.error.code === 800) return null; // rien trouvé
+    if (d.error.code === 4) throw new HttpError(503, "Deezer est occupé, réessaie dans quelques secondes");
+    throw new HttpError(502, "Deezer n'a pas répondu");
+  }
+  return d;
+}
+
+// Pochettes : seulement les serveurs d'images de Deezer.
+const urlDeezer = (u) => {
+  try {
+    const url = new URL(u);
+    return url.protocol === "https:" && /(^|\.)dzcdn\.net$/.test(url.hostname) ? url.href : null;
+  } catch {
+    return null;
+  }
+};
+const typeDeezer = (t) => (t === "compile" ? "Compilation" : t === "ep" || t === "single" ? "Single / EP" : "Album");
+const guillemets = (t) => String(t).replace(/"/g, " ");
+const artisteUtile = (a) => (a && !/^various artists$/i.test(a) ? a : "");
+// Un même disque peut avoir un code EAN à 13 chiffres ou UPC à 12 (sans le 0 de tête).
+const variantesCode = (c) => [...new Set([c, c.length === 12 ? "0" + c : null, c.length === 13 && c[0] === "0" ? c.slice(1) : null].filter(Boolean))];
+
+// Même enchaînement que pour MusicBrainz : code-barres, puis titre + artiste, puis titre seul. 3 albums au plus.
+async function albumsDeezer(lu) {
+  const trouves = new Map();
+  if (lu.codeBarres) {
+    for (const code of variantesCode(lu.codeBarres)) {
+      const a = await deezer(`album/upc:${code}`);
+      if (a && a.id) {
+        trouves.set(a.id, a);
+        break;
+      }
+    }
+  }
+  const artiste = artisteUtile(lu.artiste);
+  const essais = [];
+  if (lu.titre && artiste) essais.push(`artist:"${guillemets(artiste)}" album:"${guillemets(lu.titre)}"`, `${lu.titre} ${artiste}`);
+  if (lu.titre) essais.push(lu.titre);
+  else if (artiste) essais.push(`artist:"${guillemets(artiste)}"`);
+  for (const q of essais) {
+    if (trouves.size) break;
+    const d = await deezer("search/album", { q, limit: "5" });
+    for (const a of (d && d.data) || []) if (a && a.id) trouves.set(a.id, a);
+  }
+  return [...trouves.values()].slice(0, 3);
+}
+
+async function chercherDeezer(session, corps) {
+  exigerAdmin(session);
+  if (!Array.isArray(corps.disques) || !corps.disques.length || corps.disques.length > 20) throw new HttpError(400, "Disques invalides");
+  const texte = (v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 120) : null);
+  const lus = corps.disques.map((d) => ({ titre: texte(d && d.titre), artiste: texte(d && d.artiste), codeBarres: codeBarresDe(d && d.codeBarres) }));
+  const trouves = [];
+  for (const lu of lus) {
+    try {
+      trouves.push({ albums: lu.titre || lu.artiste || lu.codeBarres ? await albumsDeezer(lu) : [] });
+    } catch (e) {
+      if (!(e instanceof HttpError)) throw e;
+      trouves.push({ albums: [], erreur: e.message });
+    }
+  }
+  const existants = await albumsParMbid(trouves.flatMap((t) => t.albums.map((a) => "dz:" + a.id)));
+  const exIds = [...existants.values()].flatMap((v) => v.exIds);
+  const exemplaires = exIds.length ? await supportsDesExemplaires(exIds) : new Map();
+  return {
+    disques: trouves.map((t) => ({
+      erreur: t.erreur || null,
+      candidats: t.albums.map((a) => {
+        const deja = existants.get("dz:" + a.id);
+        return {
+          releaseId: "dz:" + a.id,
+          source: "deezer",
+          titre: String(a.title || "").slice(0, 300),
+          artistes: String((a.artist && a.artist.name) || "").slice(0, 300),
+          annee: anneeDe(a.release_date),
+          pays: null,
+          format: "trouvé sur Deezer",
+          label: a.label ? String(a.label).slice(0, 200) : null,
+          codeBarres: codeBarresDe(a.upc),
+          type: typeDeezer(a.record_type),
+          pochette: urlDeezer(a.cover_medium),
+          dejaDansLaBase: deja ? { titre: deja.titre, exemplaires: deja.exIds.map((id) => exemplaires.get(id)).filter(Boolean) } : null,
+        };
+      }),
+    })),
+  };
+}
+
+// Fiche Deezer complète mise au format d'une « release » MusicBrainz, pour réutiliser l'import.
+function releaseDepuisDeezer(a) {
+  const nom = String((a.artist && a.artist.name) || "").slice(0, 200);
+  const date = typeof a.release_date === "string" ? a.release_date.slice(0, 10) : undefined;
+  const cle = "dz:" + a.id;
+  return {
+    id: cle,
+    deezerId: String(a.id),
+    title: String(a.title || "").slice(0, 300),
+    date,
+    barcode: codeBarresDe(a.upc),
+    "artist-credit": nom ? [{ name: nom, artist: { id: null, name: nom } }] : [],
+    "release-group": { id: cle, title: String(a.title || "").slice(0, 300), "first-release-date": date, "primary-type": a.record_type === "ep" || a.record_type === "single" ? "EP" : "Album", "secondary-types": a.record_type === "compile" ? ["Compilation"] : [] },
+    "label-info": a.label ? [{ label: { name: String(a.label).slice(0, 200) } }] : [],
+    genres: ((a.genres && a.genres.data) || []).slice(0, 10).map((g) => ({ name: String((g && g.name) || "").slice(0, 60) })),
+    media: [{ format: "CD", tracks: ((a.tracks && a.tracks.data) || []).slice(0, 150).map((t, i) => ({ number: String(i + 1), title: String((t && t.title) || "").slice(0, 200), length: Number.isFinite(t && t.duration) ? t.duration * 1000 : undefined })) }],
+    pochetteDeezer: urlDeezer(a.cover_xl || a.cover_big),
+  };
+}
+
 // ----- /musique-analyser-photo : pochette, dos du boîtier ou tranches, lus par OpenAI -----
 // Même quota journalier que les photos de films (compteur partagé). N'écrit rien dans Airtable.
 const CD_PHOTO_MAX = 15; // disques retenus par photo (chaque disque = 1 appel MusicBrainz, à 1 par seconde)
@@ -1848,10 +1977,10 @@ async function analyserPhotoCd(session, corps) {
 // ----- /musique-importer -----
 function validerElementCd(e) {
   if (!e || typeof e !== "object") throw new HttpError(400, "Élément invalide");
-  if (typeof e.releaseId !== "string" || !MBID.test(e.releaseId)) throw new HttpError(400, "ID MusicBrainz invalide");
+  if (typeof e.releaseId !== "string" || !cleAlbumValide(e.releaseId)) throw new HttpError(400, "ID MusicBrainz invalide");
   if (!SUPPORTS_MUSIQUE.includes(e.support)) throw new HttpError(400, "Support invalide");
   const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
-  const release = e.release === undefined || e.release === null ? null : releaseMb(e.release, { pistes: true });
+  const release = e.release === undefined || e.release === null || !MBID.test(e.releaseId) ? null : releaseMb(e.release, { pistes: true });
   if (e.release && (!release || release.id !== e.releaseId)) throw new HttpError(400, "Fiche MusicBrainz invalide");
   const genresRg = Array.isArray(e.genresRg) ? e.genresRg.slice(0, 20).map((g) => ({ name: texteMb(g && g.name, 60) })) : null;
   return { releaseId: e.releaseId, support: e.support, edition: texte(e.edition, 200), emplacement: texte(e.emplacement, 100), doublon: e.doublon === true, release, genresRg };
@@ -1879,10 +2008,24 @@ function pistesTexte(media) {
 
 // Artistes : une lecture pour tout le lot, puis création groupée de ceux qui manquent.
 // credits : liste d'« artist-credit » MusicBrainz ; renvoie Map(MBID artiste → identifiant Airtable).
+const cleArtiste = (c) => (c && c.artist ? (MBID.test(c.artist.id || "") ? c.artist.id : c.artist.name ? "nom:" + c.artist.name.toLowerCase() : null) : null);
 async function idsArtistes(credits) {
   const parMbid = new Map();
-  for (const c of credits.flat()) if (c && c.artist && MBID.test(c.artist.id || "")) parMbid.set(c.artist.id, c.artist.name);
+  const parNom = new Map(); // artistes venus de Deezer, sans ID MusicBrainz : retrouvés par leur nom
+  for (const c of credits.flat()) {
+    if (c && c.artist && MBID.test(c.artist.id || "")) parMbid.set(c.artist.id, c.artist.name);
+    else if (c && c.artist && c.artist.name) parNom.set("nom:" + c.artist.name.toLowerCase(), c.artist.name);
+  }
   const ids = new Map();
+  const noms = [...parNom.keys()];
+  for (let i = 0; i < noms.length; i += 30) {
+    const lot = noms.slice(i, i + 30);
+    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((k) => `LOWER({${FAR.nom}})=${chaineFormule(k.slice(4))}`)), [FAR.nom], baseMusique());
+    for (const r of recs) ids.set("nom:" + String(r.fields[FAR.nom] || "").toLowerCase(), r.id);
+  }
+  const nomsManquants = noms.filter((k) => !ids.has(k));
+  const creesNoms = await creerLot(TABLE_ARTISTES, nomsManquants.map((k) => ({ [FAR.nom]: parNom.get(k) })), baseMusique());
+  nomsManquants.forEach((k, i) => ids.set(k, creesNoms[i].id));
   const mbids = [...parMbid.keys()];
   for (let i = 0; i < mbids.length; i += 30) {
     const lot = mbids.slice(i, i + 30);
@@ -1913,8 +2056,15 @@ async function importerCd(session, corps) {
   const infos = [];
   for (const [k, e] of elements.entries()) {
     try {
-      const r = e.release || (await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" }));
-      if (!r || !r["release-group"] || !MBID.test(r["release-group"].id || "")) throw new HttpError(404, "Album introuvable sur MusicBrainz");
+      let r;
+      if (DEEZER_ID.test(e.releaseId)) {
+        const a = await deezer(`album/${e.releaseId.slice(3)}`);
+        if (!a || !a.id) throw new HttpError(404, "Album introuvable sur Deezer");
+        r = releaseDepuisDeezer(a);
+      } else {
+        r = e.release || (await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" }));
+      }
+      if (!r || !r["release-group"] || !cleAlbumValide(r["release-group"].id)) throw new HttpError(404, "Album introuvable sur MusicBrainz");
       infos[k] = r;
     } catch (err) {
       erreur(k, err);
@@ -1951,7 +2101,7 @@ async function importerCd(session, corps) {
       let genres = genresMusique(r.genres);
       const e = elements[exemplaires.find((x) => x.rg === rg).k];
       if (!genres.length && e.release) genres = genresMusique(e.genresRg); // lu par le navigateur, pas de relance serveur
-      else if (!genres.length) {
+      else if (!genres.length && MBID.test(rg)) {
         try {
           const g = await musicbrainz(`release-group/${rg}`, { inc: "genres" });
           genres = genresMusique(g && g.genres);
@@ -1963,16 +2113,18 @@ async function importerCd(session, corps) {
       const label = ((r["label-info"] || []).find((l) => l.label) || {}).label;
       const champs = {
         [FAL.titre]: r["release-group"].title || r.title,
-        [FAL.artistes]: [...new Set((r["artist-credit"] || []).map((c) => c.artist && artistes.get(c.artist.id)).filter(Boolean))],
+        [FAL.artistes]: [...new Set((r["artist-credit"] || []).map((c) => artistes.get(cleArtiste(c))).filter(Boolean))],
         [FAL.annee]: anneeDe(r["release-group"]["first-release-date"]) || anneeDe(r.date),
         [FAL.genres]: genres,
         [FAL.type]: typeAlbum(r["release-group"]),
         [FAL.label]: label ? label.name : undefined,
         [FAL.pistes]: pistes.texte || undefined,
         [FAL.duree]: pistes.minutes || undefined,
-        [FAL.idMb]: rg,
+        ...(r.deezerId ? { [FAL.idDeezer]: r.deezerId } : { [FAL.idMb]: rg }),
         // Pochette de l'édition si elle existe, sinon celle de l'album : Airtable la télécharge lui-même.
-        [FAL.pochette]: [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg, 500) }],
+        [FAL.pochette]: r.deezerId
+          ? r.pochetteDeezer ? [{ url: r.pochetteDeezer }] : undefined
+          : [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg, 500) }],
       };
       for (const c of Object.keys(champs)) if (champs[c] === undefined || champs[c] === null || (Array.isArray(champs[c]) && !champs[c].length)) delete champs[c];
       nouveaux.push({ rg, champs });
@@ -1987,11 +2139,11 @@ async function importerCd(session, corps) {
         [FEM.nom]: `${album.titre} — ${e.support}`,
         [FEM.album]: [album.albumId],
         [FEM.support]: e.support,
-        [FEM.idRelease]: r.id,
+        ...(MBID.test(r.id) ? { [FEM.idRelease]: r.id } : {}),
         ...(r.barcode ? { [FEM.codeBarres]: r.barcode } : {}),
         ...(e.edition ? { [FEM.edition]: e.edition } : {}),
         ...(e.emplacement ? { [FEM.emplacement]: e.emplacement } : {}),
-        [FEM.notes]: `Ajouté depuis l'app le ${jour}`,
+        [FEM.notes]: `Ajouté depuis l'app le ${jour}${r.deezerId ? " (fiche Deezer)" : ""}`,
       };
     }), baseMusique());
     const vus = new Set();

@@ -44,16 +44,23 @@ const RELEASES = {
   },
 };
 
-let tables, appelsMb, appelsOpenAI, reponseVision, occupe = 0;
+let tables, appelsMb, appelsOpenAI, reponseVision, occupe = 0, appelsDeezer = [], deezerQuota = 0;
+const DZ_ALBUM = {
+  id: 12345678, title: "Hugues Aufray en concert", upc: "602498761234", label: "Barclay", release_date: "1995-03-01", record_type: "album",
+  cover_xl: "https://e-cdns-images.dzcdn.net/images/cover/abc/1000x1000.jpg", cover_medium: "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250.jpg",
+  artist: { id: 999, name: "Hugues Aufray" }, genres: { data: [{ id: 152, name: "Variété française" }] },
+  tracks: { data: [{ title: "Céline", duration: 185 }, { title: "Santiano", duration: 150 }] },
+};
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
 function evaluer(formule, id, f) {
   if (!formule) return true;
-  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=\{|RECORD_ID)/) : [formule];
+  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=\{|RECORD_ID|LOWER)/) : [formule];
   return conds.some((c) => {
     let m;
     if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "") === JSON.parse(m[2]);
     if ((m = /^RECORD_ID\(\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return id === JSON.parse(m[1]);
+    if ((m = /^LOWER\(\{([^}]+)\}\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "").toLowerCase() === JSON.parse(m[2]);
     throw new Error("Formule non simulée : " + c);
   });
 }
@@ -64,6 +71,18 @@ globalThis.fetch = async (input, opts = {}) => {
     assert.equal(opts.headers.Authorization, "Bearer sk-test-secret");
     appelsOpenAI.push(JSON.parse(opts.body));
     return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(reponseVision) }] }], usage: { input_tokens: 1200, output_tokens: 100 } });
+  }
+  if (url.hostname === "api.deezer.com") {
+    appelsDeezer.push(url.pathname + url.search);
+    if (deezerQuota > 0) { deezerQuota--; return rep(200, { error: { type: "Exception", message: "Quota limit exceeded", code: 4 } }); }
+    if (url.pathname === "/album/upc:0602498761234") return rep(200, DZ_ALBUM);
+    if (url.pathname === "/album/" + DZ_ALBUM.id) return rep(200, DZ_ALBUM);
+    if (url.pathname.startsWith("/album/")) return rep(200, { error: { type: "DataException", message: "no data", code: 800 } });
+    if (url.pathname === "/search/album") {
+      const q = url.searchParams.get("q").toLowerCase();
+      return rep(200, { data: q.includes("concert") ? [{ id: DZ_ALBUM.id, title: DZ_ALBUM.title, artist: DZ_ALBUM.artist, cover_medium: "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250.jpg", record_type: "album" }] : [] });
+    }
+    return rep(404, {});
   }
   if (url.hostname === "musicbrainz.org") {
     assert.match(opts.headers["User-Agent"], /MaVideotheque/);
@@ -130,7 +149,7 @@ globalThis.fetch = async (input, opts = {}) => {
 
 beforeEach(() => {
   _interne.viderCache();
-  appelsMb = []; appelsOpenAI = []; occupe = 0;
+  appelsMb = []; appelsOpenAI = []; occupe = 0; appelsDeezer = []; deezerQuota = 0;
   reponseVision = { disques: [
     { titre: "Les Marquises", artiste: "Jacques Brel", code_barres: "0 42281 64672 1", support: "CD", confiance: "haute" },
     { titre: "Le Grand Bleu", artiste: "Various Artists", code_barres: "3700000000000", support: "Coffret CD", confiance: "basse" },
@@ -381,4 +400,68 @@ test("import : fiche du navigateur qui ne correspond pas à l'ID refusée", asyn
   const r = await appel("musique-importer", { elements: [{ releaseId: REL_BO, support: "CD", release: RELEASES[REL_BREL_FR] }] });
   assert.equal(r.statusCode, 400);
   assert.equal(Object.keys(tables.ALBUMS).length, 0);
+});
+
+// ----- Deezer, en secours de MusicBrainz -----
+
+test("Deezer : code-barres (UPC à 12 chiffres), puis titre ; réservé à l'admin", async () => {
+  assert.equal((await appel("musique-deezer", { disques: [{ codeBarres: "602498761234" }] }, JULIEN)).statusCode, 403);
+  const r = await appel("musique-deezer", { disques: [
+    { codeBarres: "602498761234" },
+    { titre: "En concert", artiste: "Hugues Aufray" },
+    { titre: "Introuvable", artiste: null },
+  ] });
+  assert.equal(r.statusCode, 200);
+  const { disques } = lire(r);
+  assert.equal(disques[0].candidats[0].releaseId, "dz:12345678");
+  assert.equal(disques[0].candidats[0].annee, 1995);
+  assert.equal(disques[0].candidats[0].pochette, "https://e-cdns-images.dzcdn.net/images/cover/abc/250x250.jpg");
+  assert.ok(appelsDeezer.includes("/album/upc:0602498761234"));
+  assert.equal(disques[1].candidats[0].releaseId, "dz:12345678");
+  assert.deepEqual(disques[2].candidats, []);
+  assert.equal(appelsMb.length, 0);
+  assert.equal((await appel("musique-deezer", { disques: [] })).statusCode, 400);
+});
+
+test("Deezer occupé : le disque est signalé, les autres continuent", async () => {
+  deezerQuota = 1;
+  const { disques } = lire(await appel("musique-deezer", { disques: [{ codeBarres: "602498761234" }, { titre: "concert" }] }));
+  assert.equal(disques[0].erreur, "Deezer est occupé, réessaie dans quelques secondes");
+  assert.equal(disques[1].candidats[0].releaseId, "dz:12345678");
+});
+
+test("import d'un album Deezer : ID Deezer, artiste retrouvé par son nom, doublon détecté", async () => {
+  const r = lire(await appel("musique-importer", { elements: [{ releaseId: "dz:12345678", support: "CD", emplacement: "Tiroir 2" }] }));
+  assert.equal(r.resultats[0].statut, "album_et_exemplaire");
+  const [album] = Object.values(tables.ALBUMS);
+  assert.equal(album.Titre, "Hugues Aufray en concert");
+  assert.equal(album["ID Deezer"], "12345678");
+  assert.equal(album["ID MusicBrainz"], undefined);
+  assert.equal(album["Année"], 1995);
+  assert.deepEqual(album.Genres, ["Chanson française"]);
+  assert.equal(album.Label, "Barclay");
+  assert.equal(album.Pistes, "1. Céline (3:05)\n2. Santiano (2:30)");
+  assert.equal(album.Pochette[0].url, "https://e-cdns-images.dzcdn.net/images/cover/abc/1000x1000.jpg");
+  assert.deepEqual(Object.values(tables.ARTISTES), [{ Nom: "Hugues Aufray" }]);
+  const [ex] = Object.values(tables.EXEMPLAIRES_MUSIQUE);
+  assert.equal(ex["Code-barres"], "602498761234");
+  assert.equal(ex["ID MusicBrainz release"], undefined);
+  assert.match(ex.Notes, /fiche Deezer/);
+  assert.equal(appelsMb.length, 0);
+
+  // même album : doublon ; la recherche Deezer le signale ; l'artiste n'est pas recréé
+  const d = lire(await appel("musique-importer", { elements: [{ releaseId: "dz:12345678", support: "CD" }] }));
+  assert.equal(d.resultats[0].statut, "doublon");
+  const { disques } = lire(await appel("musique-deezer", { disques: [{ titre: "concert" }] }));
+  assert.equal(disques[0].candidats[0].dejaDansLaBase.exemplaires[0].emplacement, "Tiroir 2");
+  tables.ALBUMS = {}; tables.EXEMPLAIRES_MUSIQUE = {};
+  lire(await appel("musique-importer", { elements: [{ releaseId: "dz:12345678", support: "CD" }] }));
+  assert.equal(Object.keys(tables.ARTISTES).length, 1);
+});
+
+test("import Deezer : identifiant invalide ou inconnu", async () => {
+  assert.equal((await appel("musique-importer", { elements: [{ releaseId: "dz:abc", support: "CD" }] })).statusCode, 400);
+  const r = lire(await appel("musique-importer", { elements: [{ releaseId: "dz:1", support: "CD" }] }));
+  assert.equal(r.resultats[0].statut, "erreur");
+  assert.equal(r.resultats[0].message, "Album introuvable sur Deezer");
 });

@@ -38,7 +38,7 @@ Depuis le 20 déc., la musique vit dans une **base séparée « Ma CDthèque »*
 | Table | Contenu |
 |---|---|
 | ARTISTES | Nom, ID MusicBrainz, Albums (lien) |
-| ALBUMS | Titre, Artistes (lien), Année, Pochette, Genres, Type (Album, Compilation, Live, Single / EP, Bande originale), Label, Pistes, Durée (min), Tags / ambiance, Résumé IA, ID MusicBrainz, À vérifier, Exemplaires (lien) |
+| ALBUMS | Titre, Artistes (lien), Année, Pochette, Genres, Type (Album, Compilation, Live, Single / EP, Bande originale), Label, Pistes, Durée (min), Tags / ambiance, Résumé IA, ID MusicBrainz, ID Deezer, À vérifier, Exemplaires (lien) |
 | EXEMPLAIRES_MUSIQUE | Exemplaire, Album (lien), Support (CD, Vinyle, Coffret CD, Cassette, SACD), Édition, Code-barres, ID MusicBrainz release, Emplacement, Prêté à, Notes |
 
 - **Genres** : MusicBrainz donne des genres anglais très détaillés (« art rock », « chanson française »…). Ils sont ramenés à la liste du champ, et le reste est ignoré.
@@ -65,6 +65,13 @@ MusicBrainz compte cette limite **par adresse IP**. Or les fonctions Scaleway pa
 - si MusicBrainz ne répond pas au navigateur, l'app repasse automatiquement par l'ancienne recherche côté serveur.
 
 Pour la photo, `rechercher:false` demande au serveur de seulement lire la photo, puis le navigateur cherche chaque disque.
+
+**Deezer en secours** (ajouté le 20 déc., après un essai à 4 disques trouvés sur 9) :
+- Quand MusicBrainz ne connaît pas un disque, ou ne répond pas au navigateur, la fonction Scaleway le cherche sur Deezer (route `POST /musique-deezer`, gratuite et sans clé). Elle essaie le code-barres (EAN à 13 chiffres ou UPC à 12), puis titre + artiste, puis le titre seul.
+- Ces albums ont un `releaseId` de la forme `dz:123456`. À l'import, la fonction relit la fiche Deezer, qui donne les pistes, le label, la date et la pochette.
+- Dans ALBUMS, le champ **ID Deezer** remplace alors « ID MusicBrainz » et sert à repérer les doublons. Les artistes sont retrouvés par leur nom.
+- Limite connue : un même album ajouté une fois par MusicBrainz et une fois par Deezer n'est pas reconnu comme doublon.
+- Ce qui est testé : les tests simulent Deezer. Le format des réponses vient de la documentation publique de Deezer et n'a pas pu être essayé en réel depuis ici.
 
 ## Coûts
 
