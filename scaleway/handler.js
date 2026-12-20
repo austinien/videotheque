@@ -907,6 +907,37 @@ async function filmsDesPersonnes(personnes, titres) {
   return out;
 }
 
+// Variantes plus courtes d'un titre : partie avant « : » ou « - », puis en retirant les derniers mots.
+function raccourcis(titre) {
+  const out = [];
+  const avant = titre.split(/\s[:\-–]\s|\s*:\s*/)[0].trim();
+  if (avant && avant !== titre) out.push(avant);
+  const mots = avant.split(/\s+/);
+  for (let n = mots.length - 1; n >= 1 && out.length < 3; n--) {
+    const q = mots.slice(0, n).join(" ");
+    if (q.length >= 3 && !out.includes(q)) out.push(q);
+  }
+  return out.slice(0, 3);
+}
+
+// Coffret non détaillé (« Kenshin : la trilogie ») : on cherche la saga TMDb et on renvoie ses films.
+async function filmsDuCoffret(titre) {
+  const q = normaliser(titre)
+    .replace(/\b(coffret|trilogie|tetralogie|quadrilogie|integrale|saga|collection|la|le|les|l|de|des|du|\d+ ?(dvd|films?|disques?))\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (q.length < 3) return [];
+  const res = await tmdb("search/collection", { query: q, language: "fr-FR" });
+  const col = ((res && res.results) || []).find((c) => similarite(q, String(c.name || "").replace(/\b(saga|collection)\b/gi, "")) >= 0.5 || normaliser(c.name).includes(q));
+  if (!col) return [];
+  const d = await tmdb(`collection/${col.id}`, { language: "fr-FR" });
+  return ((d && d.parts) || [])
+    .filter((f) => f.release_date)
+    .sort((a, b) => a.release_date.localeCompare(b.release_date))
+    .slice(0, 10)
+    .map((f) => ({ saga: col.name, film: f }));
+}
+
 // Une série TMDb, présentée avec les mêmes noms de champs qu'un film.
 const commeFilm = (t) => ({ ...t, title: t.name, original_title: t.original_name, release_date: t.first_air_date });
 
@@ -924,6 +955,14 @@ async function candidatsTmdb(titre, annee, { titreOriginal = null, personnes = [
     let res = annee ? await chercherFilms(q, { year: annee }) : null;
     if (!res || !res.results || !res.results.length) res = await chercherFilms(q, {});
     for (const f of ((res && res.results) || []).slice(0, 10)) if (!trouves.has(f.id)) trouves.set(f.id, f);
+  }
+  // Rien trouvé : on raccourcit le titre (« Smitty le chien » → « Smitty le » → « Smitty »).
+  if (!trouves.size) {
+    for (const q of raccourcis(titre)) {
+      const res = await chercherFilms(q, {});
+      for (const f of ((res && res.results) || []).slice(0, 10)) if (!trouves.has(f.id)) trouves.set(f.id, f);
+      if (trouves.size) break;
+    }
   }
   const parPersonne = personnes.length && media === "film" ? await filmsDesPersonnes(personnes, titres) : new Map();
   for (const [id, f] of parPersonne) if (!trouves.has(id)) trouves.set(id, f);
@@ -1046,7 +1085,7 @@ async function analyserPhoto(session, corps) {
   );
   const objets = (Array.isArray(resultat.objets) ? resultat.objets : []).slice(0, OBJETS_MAX);
 
-  const elements = await parLots(objets, 5, async (o) => {
+  const elements = (await parLots(objets, 5, async (o) => {
     const titre = String(o.titre_probable || o.titre_lu || "").slice(0, 200).trim();
     const annee = Number.isInteger(o.annee) && o.annee > 1880 && o.annee < 2100 ? o.annee : null;
     const base = {
@@ -1063,11 +1102,27 @@ async function analyserPhoto(session, corps) {
       confianceLecture: o.confiance,
       candidats: [],
     };
+    if (o.type === "coffret" && titre) {
+      const parts = await filmsDuCoffret(titre);
+      if (parts.length)
+        return parts.map(({ saga, film: f }) => ({
+          ...base,
+          titreProbable: f.title,
+          type: "film",
+          media: "film",
+          coffret: base.coffret || base.titreLu,
+          saga,
+          candidats: [{
+            tmdbId: f.id, titre: f.title, titreOriginal: f.original_title, annee: anneeDe(f.release_date),
+            affiche: afficheUrl(f.poster_path), score: 1, similarite: 1, personneConfirmee: false,
+          }],
+        }));
+    }
     if (!MEDIAS.includes(o.type) || !titre) return base;
     base.media = o.type;
     base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes, media: o.type });
     return base;
-  });
+  })).flat();
 
   const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => ({ media: e.media, id: c.tmdbId }))));
   for (const e of elements) {
@@ -1235,4 +1290,4 @@ async function importer(session, corps) {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
+export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis };
