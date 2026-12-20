@@ -46,6 +46,17 @@
       <div id="resultat"></div>
     </section>
 
+    <section class="panneau">
+      <h2>⭐ Noter un film que j'ai vu</h2>
+      <p class="sous-titre">Même de mémoire : ta note sert aux prochaines recommandations.</p>
+      <div class="ligne-recherche">
+        <input id="titre-avis" maxlength="100" placeholder="Titre du film" autocomplete="off" enterkeyhint="search" aria-label="Titre du film">
+        <button id="btn-chercher-film" class="secondaire">Chercher</button>
+      </div>
+      <div id="msg-avis" class="message" role="status"></div>
+      <div id="films-avis"></div>
+    </section>
+
     <section id="bloc-import" class="panneau" hidden>
       <h2>📷 Ajouter des films depuis une photo</h2>
       <label for="photo">Photos d'étagères, de tranches ou de jaquettes (10 max à la fois)</label>

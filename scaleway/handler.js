@@ -99,6 +99,8 @@ async function handle(event) {
     if (route === "analyser-photo" && methode === "POST")
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
+    if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
+    if (route === "chercher-film" && methode === "POST") return json(200, await chercherFilm(session, lireCorps(event)));
 
     return json(404, { erreur: "Route inconnue" });
   } catch (e) {
@@ -558,10 +560,126 @@ ${catalogue}`;
         acteurs: noms(acteursDe(f)),
         realisateurs: noms(realDe(f)),
         affiche: afficheDe.get(f.id) || null,
+        id: f.id,
         vu: !!(a && a.fields[FA.vu]),
+        monAvis: avisPublic(a),
         raison: c.raison,
       };
     }),
+  };
+}
+
+// =====================================================================
+// ---------- Avis des membres (table AVIS) ----------
+// =====================================================================
+// Le membre vient TOUJOURS de la session (lien ACCES → Membre), jamais du corps de la requête.
+// Un seul avis par membre et par film. Absence d'avis = non vu ; retirer son avis = redevenir « non vu ».
+// POST /avis { film: "rec…", note: 1..10, commentaire?, date?: "AAAA-MM-JJ" | null (null = vu de mémoire) }
+// POST /avis { film: "rec…", supprimer: true }
+// POST /chercher-film { q: "titre" } → films du catalogue avec mon avis, pour noter un film vu.
+const COMMENTAIRE_MAX = 1000;
+const RECHERCHE_MAX = 8;
+const ID_REC = /^rec[A-Za-z0-9]{14}$/;
+
+function membreDeSession(session) {
+  const id = texteChamp(session.acces.fields["Membre"]);
+  if (!ID_REC.test(id)) throw new HttpError(403, "Ton accès n'est relié à aucun membre de la famille");
+  return id;
+}
+
+// Ce que le navigateur reçoit d'un avis : pas d'identifiant de membre ni de champ interne.
+function avisPublic(a) {
+  if (!a) return null;
+  const f = a.fields;
+  return {
+    vu: !!f[FA.vu],
+    note: typeof f[FA.note] === "number" ? f[FA.note] : null,
+    commentaire: f[FA.commentaire] || "",
+    date: f[FA.date] || null,
+  };
+}
+
+async function avisDuMembre(membreId, filmIds) {
+  // Filtre en code (les formules Airtable sur les liens renvoient des noms, pas des identifiants).
+  const tous = await chercherTout(TABLE_AVIS, "", Object.values(FA));
+  const parFilm = new Map();
+  for (const a of tous)
+    if ((a.fields[FA.membre] || []).includes(membreId))
+      for (const fid of a.fields[FA.film] || []) if (!filmIds || filmIds.includes(fid)) parFilm.set(fid, a);
+  return parFilm;
+}
+
+function dateValide(v) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const t = Date.parse(v + "T00:00:00Z");
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === v && t <= Date.now() + 86400000 && v >= "1900-01-01";
+}
+
+async function enregistrerAvis(session, corps) {
+  const membreId = membreDeSession(session);
+  const film = corps.film;
+  if (typeof film !== "string" || !ID_REC.test(film)) throw new HttpError(400, "Film invalide");
+  let fiche;
+  try {
+    fiche = await airtable("GET", `${encodeURIComponent(TABLE_FILMS)}/${film}`);
+  } catch (e) {
+    if (String(e.message).includes("404")) throw new HttpError(404, "Film introuvable");
+    throw e;
+  }
+  const existant = (await avisDuMembre(membreId, [film])).get(film) || null;
+
+  if (corps.supprimer === true) {
+    if (existant) await airtable("DELETE", `${encodeURIComponent(TABLE_AVIS)}/${existant.id}`);
+    return { ok: true, monAvis: null };
+  }
+
+  const note = corps.note;
+  if (!Number.isInteger(note) || note < 1 || note > 10) throw new HttpError(400, "La note doit être un nombre entier de 1 à 10");
+  const commentaire = corps.commentaire == null ? "" : corps.commentaire;
+  if (typeof commentaire !== "string" || commentaire.length > COMMENTAIRE_MAX) throw new HttpError(400, "Commentaire trop long (1000 caractères maximum)");
+  const date = corps.date == null || corps.date === "" ? null : corps.date;
+  if (date !== null && (typeof date !== "string" || !dateValide(date))) throw new HttpError(400, "Date invalide");
+
+  const champs = { [FA.vu]: true, [FA.note]: note, [FA.commentaire]: commentaire.trim(), [FA.date]: date };
+  const rec = existant
+    ? await modifier(TABLE_AVIS, existant.id, champs)
+    : await creer(TABLE_AVIS, { [FA.membre]: [membreId], [FA.film]: [fiche.id], ...champs });
+  return { ok: true, monAvis: avisPublic(rec) };
+}
+
+async function chercherFilm(session, corps) {
+  const membreId = membreDeSession(session);
+  const q = typeof corps.q === "string" ? sansAccents(corps.q.trim()).slice(0, 100) : "";
+  if (q.length < 2) throw new HttpError(400, "Tape au moins 2 lettres du titre");
+  const films = await chercherTout(TABLE_FILMS, "", [FF.titre, FF.titreOriginal, FF.annee, FF.type]);
+  const score = (f) => {
+    const t = sansAccents(f.fields[FF.titre] || ""), o = sansAccents(f.fields[FF.titreOriginal] || "");
+    if (t === q || o === q) return 3;
+    if (t.startsWith(q) || o.startsWith(q)) return 2;
+    return t.includes(q) || o.includes(q) ? 1 : 0;
+  };
+  const trouves = films
+    .map((f) => [score(f), f])
+    .filter(([s]) => s > 0)
+    .sort((a, b) => b[0] - a[0] || String(a[1].fields[FF.titre]).localeCompare(String(b[1].fields[FF.titre]), "fr"))
+    .slice(0, RECHERCHE_MAX)
+    .map(([, f]) => f);
+  if (!trouves.length) return { films: [] };
+  const ids = trouves.map((f) => f.id);
+  const [details, avis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche]), avisDuMembre(membreId, ids)]);
+  const afficheDe = new Map(details.map((d) => {
+    const a = (d.fields[FF.affiche] || [])[0];
+    return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
+  }));
+  return {
+    films: trouves.map((f) => ({
+      id: f.id,
+      titre: f.fields[FF.titre] || "",
+      annee: f.fields[FF.annee] || null,
+      serie: f.fields[FF.type] === TYPE_SERIE,
+      affiche: afficheDe.get(f.id) || null,
+      monAvis: avisPublic(avis.get(f.id)),
+    })),
   };
 }
 

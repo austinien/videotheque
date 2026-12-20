@@ -49,6 +49,7 @@ globalThis.fetch = async (input, opts = {}) => {
     const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
     return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, fields: structuredClone(fields) })) });
   }
+  if (meth === "DELETE") { delete t[id]; return rep(200, { id, deleted: true }); }
   const { fields } = JSON.parse(opts.body);
   if (meth === "PATCH") { Object.assign(t[id], fields); return rep(200, { id, fields: t[id] }); }
   if (meth === "POST") { const nid = "rec" + Math.random().toString(36).slice(2, 16).padEnd(14, "0"); t[nid] = { ...fields }; return rep(200, { id: nid, fields: t[nid] }); }
@@ -127,7 +128,7 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
   assert.deepEqual(r.films[0], {
     titre: "Heat", annee: 1995, duree: 170, serie: false, genres: ["Action", "Thriller"],
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
-    affiche: "https://dl.airtable.com/heat-large.jpg", vu: false, raison: "R1",
+    affiche: "https://dl.airtable.com/heat-large.jpg", id: HEAT, vu: false, monAvis: null, raison: "R1",
   });
   assert.equal(r.films[1].acteurs[0], "Tom Hardy");
   assert.equal(r.films[1].affiche, null);
@@ -176,4 +177,75 @@ test("RECO_MOTEUR=make : retour à l'ancien scénario, texte brut", async () => 
   assert.equal(r.body, "Texte Make");
   assert.deepEqual(appelsMake, [{ membre: "Julien", demande: "action" }]);
   assert.equal(appelsOpenAI.length, 0);
+});
+
+// ---------- Avis ----------
+const avisDe = (membre, film) => Object.entries(tables.AVIS).filter(([, a]) => a.Membre.includes(membre) && a.Film.includes(film));
+
+test("avis : la réponse de recommandation contient mon avis, jamais celui des autres", async () => {
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }, { id: MADMAX, raison: "R2" }] };
+  const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } }));
+  assert.equal(r.films[0].monAvis, null); // Julien a vu Heat, pas Tom
+  assert.doesNotMatch(JSON.stringify(r), /secret de Julien/);
+  assert.deepEqual(r.films[1].monAvis, { vu: true, note: 9, commentaire: "", date: null });
+});
+
+test("avis : création de mémoire (sans date), le membre vient de la session", async () => {
+  const r = await appel("avis", { jeton: jetonPour(TOM), corps: { film: HEAT, note: 8, commentaire: "  Culte  ", date: null, membre: M_JULIEN } });
+  assert.equal(r.statusCode, 200, r.body);
+  assert.deepEqual(lire(r).monAvis, { vu: true, note: 8, commentaire: "Culte", date: null });
+  const tom = avisDe(M_TOM, HEAT);
+  assert.equal(tom.length, 1);
+  assert.deepEqual(tom[0][1].Membre, [M_TOM]);
+  assert.equal(avisDe(M_JULIEN, HEAT)[0][1].Commentaire, "secret de Julien"); // intact
+});
+
+test("avis : un deuxième envoi modifie l'avis existant au lieu d'en créer un autre", async () => {
+  const j = jetonPour(TOM);
+  await appel("avis", { jeton: j, corps: { film: MADMAX, note: 7, date: "2026-12-01" } });
+  const avant = Object.keys(tables.AVIS).length;
+  const r = lire(await appel("avis", { jeton: j, corps: { film: MADMAX, note: 10, commentaire: "encore mieux", date: null } }));
+  assert.equal(Object.keys(tables.AVIS).length, avant);
+  assert.deepEqual(r.monAvis, { vu: true, note: 10, commentaire: "encore mieux", date: null });
+});
+
+test("avis : retirer son avis remet le film en « non vu », sans toucher aux autres", async () => {
+  const r = await appel("avis", { jeton: jetonPour(TOM), corps: { film: MADMAX, supprimer: true } });
+  assert.equal(r.statusCode, 200, r.body);
+  assert.equal(avisDe(M_TOM, MADMAX).length, 0);
+  assert.equal(avisDe(M_JULIEN, HEAT).length, 1);
+  const rj = await appel("avis", { jeton: jetonPour(JULIEN), corps: { film: MADMAX, supprimer: true } });
+  assert.equal(rj.statusCode, 200);
+});
+
+test("avis : valeurs refusées", async () => {
+  const j = jetonPour(TOM);
+  for (const corps of [
+    { film: HEAT, note: 0 }, { film: HEAT, note: 11 }, { film: HEAT, note: 7.5 }, { film: HEAT, note: "8" }, { film: HEAT },
+    { film: HEAT, note: 8, date: "2026-02-30" }, { film: HEAT, note: 8, date: "2999-01-01" }, { film: HEAT, note: 8, commentaire: "x".repeat(1001) },
+    { film: "pas-un-id", note: 8 },
+  ]) assert.equal((await appel("avis", { jeton: j, corps })).statusCode, 400, JSON.stringify(corps));
+  assert.equal((await appel("avis", { jeton: j, corps: { film: ID("inconnu"), note: 8 } })).statusCode, 404);
+  assert.equal((await appel("avis", { corps: { film: HEAT, note: 8 } })).statusCode, 401);
+  assert.equal(avisDe(M_TOM, HEAT).length, 0);
+});
+
+test("avis : un accès sans membre relié ne peut rien écrire", async () => {
+  tables.ACCES[ID("orphelin")] = { Identifiant: "x", Actif: true };
+  const r = await appel("avis", { jeton: jetonPour(ID("orphelin")), corps: { film: HEAT, note: 8 } });
+  assert.equal(r.statusCode, 403);
+});
+
+test("chercher-film : par titre (sans accents), avec mon avis", async () => {
+  const r = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "mad" } }));
+  assert.equal(r.films.length, 1);
+  assert.equal(r.films[0].id, MADMAX);
+  assert.equal(r.films[0].monAvis.note, 9);
+  const a = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "amnesie" } }));
+  assert.equal(a.films[0].titre, "Amour & Amnésie");
+  assert.equal(a.films[0].monAvis, null);
+  const h = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "heat" } }));
+  assert.equal(h.films[0].affiche, "https://dl.airtable.com/heat-large.jpg");
+  assert.equal(h.films[0].monAvis, null); // l'avis de Julien n'est pas renvoyé à Tom
+  assert.equal((await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "a" } })).statusCode, 400);
 });
