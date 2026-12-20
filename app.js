@@ -312,38 +312,60 @@ function ajouterResultat(r, photo) {
   }
 }
 
-$("photo").addEventListener("change", async () => {
-  const fichiers = [...$("photo").files].slice(0, PHOTOS_MAX);
-  const ignores = $("photo").files.length - fichiers.length;
-  if (!fichiers.length) return;
-  $("photo").disabled = true;
+// File d'attente : on peut reprendre une photo pendant que la précédente est lue.
+const file = [];
+let fileEnCours = false;
+let bilanFile = null;
+
+function ajouterAFile(fichiers) {
+  if (!bilanFile) bilanFile = { lus: 0, boitiers: 0, entree: 0, sortie: 0, erreur: "", ignores: 0, total: 0 };
+  const place = Math.max(0, PHOTOS_MAX - file.length);
+  bilanFile.ignores += Math.max(0, fichiers.length - place);
+  for (const f of fichiers.slice(0, place)) { file.push(f); bilanFile.total++; }
+  if (!fileEnCours) traiterFile();
+}
+
+async function traiterFile() {
+  fileEnCours = true;
   $("btn-importer").disabled = true;
-  let lus = 0, boitiers = 0, entree = 0, sortie = 0, erreur = "";
+  const b = bilanFile;
   try {
-    for (const [i, fichier] of fichiers.entries()) {
-      message("msg-import", "Lecture de la photo " + (i + 1) + " sur " + fichiers.length + "… (20 à 60 secondes chacune)");
+    while (file.length) {
+      const fichier = file.shift();
+      const rang = b.lus + 1 + (b.erreur ? 1 : 0);
+      message("msg-import", "Lecture de la photo " + rang + " sur " + b.total + "… (20 à 60 secondes chacune)" + (file.length ? "" : " Tu peux déjà prendre la suivante."));
       try {
         const image = await preparerPhoto(fichier);
         const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
         ajouterResultat(r, ++numeroPhoto);
-        lus++;
-        boitiers += r.elements.length;
-        if (r.usage) { entree += r.usage.entree; sortie += r.usage.sortie; }
+        b.lus++;
+        b.boitiers += r.elements.length;
+        if (r.usage) { b.entree += r.usage.entree; b.sortie += r.usage.sortie; }
         dessinerCartes();
       } catch (e) {
-        erreur = "Photo " + (i + 1) + " : " + e.message;
-        if (/quota|crédit|Connexion|Session|administrateur/i.test(e.message)) break; // inutile d'insister
+        b.erreur = "Photo " + rang + " : " + e.message;
+        if (/quota|crédit|Connexion|Session|administrateur/i.test(e.message)) { b.ignores += file.length; file.length = 0; } // inutile d'insister
       }
     }
   } finally {
-    const bilan = lus + " photo(s) lue(s), " + boitiers + " boîtier(s)" + (entree ? " · " + entree + " + " + sortie + " jetons" : "") + ".";
-    const reste = ignores > 0 ? " " + ignores + " photo(s) non traitée(s) : 10 maximum à la fois." : "";
-    message("msg-import", erreur ? bilan + " " + erreur + reste : bilan + " Vérifie les cartes orange, puis importe." + reste, !erreur && !reste);
-    $("photo").disabled = false;
+    const bilan = b.lus + " photo(s) lue(s), " + b.boitiers + " boîtier(s)" + (b.entree ? " · " + b.entree + " + " + b.sortie + " jetons" : "") + ".";
+    const reste = b.ignores > 0 ? " " + b.ignores + " photo(s) non traitée(s)." : "";
+    message("msg-import", b.erreur ? bilan + " " + b.erreur + reste : bilan + " Vérifie les cartes orange, puis importe." + reste, !b.erreur && !reste);
+    bilanFile = null;
+    fileEnCours = false;
     $("btn-importer").disabled = false;
-    $("photo").value = "";
     dessinerCartes();
   }
+}
+
+$("photo").addEventListener("change", () => {
+  ajouterAFile([...$("photo").files]);
+  $("photo").value = "";
+});
+$("btn-camera").addEventListener("click", () => $("camera").click());
+$("camera").addEventListener("change", () => {
+  ajouterAFile([...$("camera").files]);
+  $("camera").value = "";
 });
 
 $("btn-importer").addEventListener("click", async () => {
