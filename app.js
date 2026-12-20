@@ -742,6 +742,71 @@ function carteCandidatCd(c) {
       bouton, etat));
 }
 
+// Photo : code-barres lu par le téléphone quand il sait le faire (gratuit), sinon lecture par OpenAI.
+async function codesBarresLocaux(fichier) {
+  if (!("BarcodeDetector" in window)) return [];
+  try {
+    const formats = await BarcodeDetector.getSupportedFormats();
+    const voulus = ["ean_13", "ean_8", "upc_a", "upc_e"].filter((f) => formats.includes(f));
+    if (!voulus.length) return [];
+    const bitmap = await createImageBitmap(fichier);
+    const codes = await new BarcodeDetector({ formats: voulus }).detect(bitmap);
+    bitmap.close();
+    return [...new Set(codes.map((c) => c.rawValue).filter((v) => /^\d{8,14}$/.test(v)))];
+  } catch {
+    return [];
+  }
+}
+
+function groupeCd(titre, candidats, note) {
+  return el("div", { class: "groupe-cd" },
+    el("div", { class: "lu groupe-titre", textContent: titre }),
+    note ? el("span", { class: "badge alerte", textContent: note }) : null,
+    ...(candidats.length ? candidats.map(carteCandidatCd) : [el("div", { class: "lu", textContent: "Aucun album trouvé sur MusicBrainz : essaie en tapant le titre." })]));
+}
+
+async function photoCd(fichier) {
+  if (!fichier) return;
+  const bouton = $("btn-photo-cd");
+  bouton.disabled = true;
+  $("cd-candidats").replaceChildren();
+  try {
+    const codes = await codesBarresLocaux(fichier);
+    if (codes.length) {
+      message("msg-cd", "Code-barres lu par le téléphone, je cherche sur MusicBrainz…", true);
+      const groupes = [];
+      for (const code of codes) {
+        const r = await api("/musique-chercher", { methode: "POST", corps: { q: code } });
+        if (r.candidats.length) groupes.push(groupeCd("Code-barres " + code, r.candidats));
+      }
+      if (groupes.length) {
+        message("msg-cd", "");
+        $("cd-candidats").replaceChildren(...groupes);
+        return;
+      }
+    }
+    message("msg-cd", (codes.length ? "Code-barres inconnu de MusicBrainz, " : "") + "je lis la photo… (une vingtaine de secondes)", true);
+    const r = await api("/musique-analyser-photo", { methode: "POST", corps: { image: await preparerPhoto(fichier) } });
+    if (!r.disques.length) return message("msg-cd", "Je n'ai rien pu lire sur cette photo. Essaie plus près, ou tape le titre.");
+    const jetons = r.jetons ? " (" + (r.jetons.entree + r.jetons.sortie) + " jetons)" : "";
+    message("msg-cd", r.disques.length + (r.disques.length > 1 ? " disques lus" : " disque lu") + jetons, true);
+    if (r.disques.length === 1 && r.disques[0].support && SUPPORTS_MUSIQUE.includes(r.disques[0].support)) $("cd-support").value = r.disques[0].support;
+    $("cd-candidats").replaceChildren(...r.disques.map((d) => {
+      const lu = [d.lu.artiste, d.lu.titre].filter(Boolean).join(" — ") || "Code-barres " + d.lu.codeBarres;
+      return groupeCd("Lu : « " + lu + " »" + (d.support ? " · " + d.support : ""), d.candidats, d.erreur || (d.confiance === "basse" ? "Lecture incertaine, vérifie" : null));
+    }));
+  } catch (e) {
+    message("msg-cd", e.message);
+  } finally {
+    bouton.disabled = false;
+    $("photo-cd").value = "";
+    $("camera-cd").value = "";
+  }
+}
+
+$("btn-photo-cd").addEventListener("click", () => $("camera-cd").click());
+$("camera-cd").addEventListener("change", () => photoCd($("camera-cd").files[0]));
+$("photo-cd").addEventListener("change", () => photoCd($("photo-cd").files[0]));
 $("btn-chercher-cd").addEventListener("click", chercherCd);
 for (const id of ["cd-titre", "cd-artiste"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); chercherCd(); } });
 
