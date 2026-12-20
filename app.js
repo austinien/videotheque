@@ -49,6 +49,7 @@ function deconnecterLocalement(texte) {
   localStorage.removeItem(CLE_JETON);
   membreConnecte = null;
   $("resultat").textContent = "";
+  $("resultat").className = "";
   afficherConnexion();
   message("msg-connexion", texte);
 }
@@ -96,15 +97,18 @@ document.addEventListener("theme-change", dessinerBoutonGoogle);
 $("chercher").addEventListener("click", async () => {
   const texte = $("demande").value.trim();
   if (texte.length < 3) {
+    $("resultat").className = "";
     $("resultat").textContent = "Dis-moi d'abord ce que tu as envie de regarder 🙂";
     return;
   }
   $("resultat").textContent = "";
+  $("resultat").className = "";
   $("chargement").hidden = false;
   $("chercher").disabled = true;
   try {
-    $("resultat").textContent = await api("/recommandation", { methode: "POST", corps: { demande: texte } });
+    afficherRecommandation(await api("/recommandation", { methode: "POST", corps: { demande: texte } }));
   } catch (e) {
+    $("resultat").className = "";
     $("resultat").textContent = e.message || "Impossible de contacter la vidéothèque.";
   } finally {
     $("chargement").hidden = true;
@@ -165,6 +169,31 @@ $("chercher").addEventListener("click", async () => {
     }
   });
 })();
+
+// Réponse JSON { intro, films: [...] } ; l'ancien moteur Make renvoie du texte brut.
+function afficherRecommandation(r) {
+  const zone = $("resultat");
+  if (typeof r === "string") { zone.className = ""; zone.textContent = r; return; }
+  zone.className = "reco";
+  const enfants = [];
+  if (r.intro) enfants.push(el("p", { class: "reco-intro", textContent: r.intro }));
+  for (const f of r.films || []) {
+    const infos = [f.annee, f.duree ? f.duree + " min" : null, f.serie ? "Série" : null].filter(Boolean).join(" · ");
+    const badges = (f.genres || []).map((g) => el("span", { class: "badge", textContent: g }));
+    if (f.vu) badges.push(el("span", { class: "badge ok", textContent: "Déjà vu" }));
+    const img = f.affiche ? el("img", { alt: "Affiche de " + f.titre, src: f.affiche, loading: "lazy" }) : el("div", { class: "sans-affiche", textContent: "🎬" });
+    enfants.push(el("div", { class: "carte carte-reco" }, img,
+      el("div", { class: "corps" },
+        el("div", { class: "reco-titre", textContent: f.titre }),
+        infos ? el("div", { class: "lu", textContent: infos }) : null,
+        f.realisateurs && f.realisateurs.length ? el("div", { class: "lu", textContent: "De " + f.realisateurs.join(", ") }) : null,
+        f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
+        el("div", {}, ...badges),
+        el("p", { class: "reco-raison", textContent: f.raison }))));
+  }
+  if (!enfants.length) enfants.push(el("p", { textContent: "Je n'ai rien trouvé qui corresponde, essaie autrement 🙂" }));
+  zone.replaceChildren(...enfants);
+}
 
 // ---------- Compte ----------
 $("btn-deconnexion").addEventListener("click", () => deconnecterLocalement(""));

@@ -156,6 +156,14 @@ details.panneau[open] > summary::after { transform: rotate(90deg); }
 .carte img { width: 70px; height: 105px; object-fit: cover; border-radius: 8px; background: var(--bordure); flex: none; box-shadow: var(--ombre); }
 .carte .corps { flex: 1; min-width: 0; }
 .carte .lu { color: var(--texte-doux); font-size: 13px; }
+/* Recommandations : la zone devient une liste de cartes */
+#resultat.reco:not(:empty) { padding: 0; background: none; border: 0; white-space: normal; }
+.reco-intro { margin: 0 0 4px; }
+.carte-reco .corps > * + * { margin-top: 2px; }
+.carte-reco img, .carte-reco .sans-affiche { width: 84px; height: 126px; }
+.carte-reco .sans-affiche { display: flex; align-items: center; justify-content: center; font-size: 28px; }
+.reco-titre { font-weight: 700; font-size: 16px; }
+.reco-raison { margin: 8px 0 0; line-height: 1.5; }
 .carte select, .carte input[type=text] { padding: 8px 10px; font-size: 14px; margin-top: 6px; background: var(--surface); border-radius: 10px; }
 .carte label { display: inline; margin: 0; font-weight: 400; font-size: 14px; }
 .carte input[type=checkbox] { width: auto; accent-color: var(--accent); }
