@@ -178,6 +178,18 @@ $("chercher").addEventListener("click", async () => {
 
 // Réponse JSON { intro, films: [...] } ; l'ancien moteur Make renvoie du texte brut.
 const RECO_PAR_PAGE = 3;
+// Synopsis replié sur 4 lignes, « Lire la suite » s'il dépasse.
+function blocResume(texte) {
+  const p = el("p", { class: "reco-resume replie", textContent: texte });
+  const lien = el("button", { type: "button", class: "lien-suite", textContent: "Lire la suite", hidden: true });
+  lien.addEventListener("click", () => {
+    const replie = p.classList.toggle("replie");
+    lien.textContent = replie ? "Lire la suite" : "Réduire";
+  });
+  // La hauteur n'est connue qu'une fois la carte affichée.
+  requestAnimationFrame(() => { if (p.scrollHeight > p.clientHeight + 2) lien.hidden = false; });
+  return el("div", {}, p, lien);
+}
 function afficherRecommandation(r) {
   const zone = $("resultat");
   if (typeof r === "string") { zone.className = ""; zone.textContent = r; return; }
@@ -197,7 +209,7 @@ function afficherRecommandation(r) {
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         ligneNotes(f),
         el("div", {}, ...badges),
-        f.resume ? el("p", { class: "reco-resume", textContent: f.resume }) : null,
+        f.resume ? blocResume(f.resume) : null,
         f.raison ? el("p", { class: "reco-raison" }, el("strong", { textContent: "Pourquoi : " }), f.raison) : null,
         blocFamille(f),
         f.id ? blocAvis(f) : null)));

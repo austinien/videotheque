@@ -98,7 +98,7 @@ beforeEach(async () => {
         "Résumé IA": "Un braqueur méthodique et un flic obsédé se traquent dans Los Angeles.", Synopsis: "Long synopsis TMDb de Heat.",
         Affiche: [{ url: "https://dl.airtable.com/heat.jpg", thumbnails: { large: { url: "https://dl.airtable.com/heat-large.jpg" } } }],
       },
-      [MADMAX]: { Synopsis: "Dans un désert, Furiosa fuit avec Max.", Titre: "Mad Max: Fury Road", "Année": 2015, "Durée": 120, Genres: [G_ACTION], "Acteurs principaux": [HARDY] },
+      [MADMAX]: { "Résumé IA": "Dans un désert, Furiosa fuit avec Max.", Titre: "Mad Max: Fury Road", "Année": 2015, "Durée": 120, Genres: [G_ACTION], "Acteurs principaux": [HARDY] },
       [CRASH]: { Titre: "Crash", "Année": 1996, "Durée": 100, Genres: [G_THRILLER] },
       [RING]: { Titre: "Ring", "Année": 1998, "Durée": 96, Genres: [G_HORREUR] },
       [AMOUR]: { Titre: "Amour & Amnésie", "Année": 2004, "Durée": 99, Genres: [G_COMEDIE] },
@@ -145,11 +145,11 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
     affiche: "https://dl.airtable.com/heat-large.jpg", notes: { imdb: null, tmdb: null }, id: HEAT, vu: false, monAvis: null,
     avisFamille: [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }],
-    resume: "Un braqueur méthodique et un flic obsédé se traquent dans Los Angeles.", raison: "R1",
+    resume: "Long synopsis TMDb de Heat.", raison: "R1",
   });
   assert.equal(r.films[1].acteurs[0], "Tom Hardy");
   assert.equal(r.films[1].affiche, null);
-  assert.equal(r.films[1].resume, "Dans un désert, Furiosa fuit avec Max."); // sans résumé IA : synopsis TMDb
+  assert.equal(r.films[1].resume, "Dans un désert, Furiosa fuit avec Max."); // sans synopsis TMDb : résumé IA
   assert.equal(r.films[1].vu, true); // vu par Tom
 });
 

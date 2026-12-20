@@ -584,8 +584,8 @@ ${catalogue}`;
         vu: !!(a && a.fields[FA.vu]),
         monAvis: avisPublic(a),
         avisFamille: famille(f.id),
-        // L'histoire : le résumé IA (2 phrases), sinon le synopsis TMDb.
-        resume: x[FF.resumeIa] || synopsisDe.get(f.id) || "",
+        // L'histoire : le synopsis TMDb (concret : noms, lieux, intrigue), sinon le résumé IA.
+        resume: synopsisDe.get(f.id) || x[FF.resumeIa] || "",
         raison: c.raison,
       };
     }),
