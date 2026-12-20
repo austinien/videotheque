@@ -522,7 +522,7 @@ async function recommanderInterne(session, demande) {
         `ambiance : ${(x[FF.tags] || []).join(", ") || "?"}`,
         x[FF.noteImdb] != null ? `IMDb ${x[FF.noteImdb]}/10` : "",
         x[FF.noteTmdb] != null ? `TMDb ${x[FF.noteTmdb]}/10` : "",
-        tronquer(x[FF.resumeIa], 220),
+        tronquer(x[FF.resumeIa], 320),
         `${prenom} : ${ligneAvis(avisParFilm.get(f.id))}`,
       ].filter(Boolean).join(" | ");
     })
@@ -537,7 +537,7 @@ Règles :
 - Respecte d'abord la demande : genre, ambiance, durée, intensité. Un film qui ne correspond pas au genre demandé est un mauvais choix : mieux vaut en proposer moins.
 - Par défaut, privilégie les films que ${prenom} n'a pas vus (« non vu » = aucun avis enregistré). Un film déjà vu reste possible s'il veut le revoir ou si la demande le justifie.
 - Sers-toi des notes et commentaires pour comprendre ses goûts, sans citer les noms de champs.
-- raison : une seule phrase naturelle, en français, sans Markdown ni emoji, qui dit pourquoi ce film colle à la demande. Ne répète pas le titre, l'année ni la durée (ils sont affichés à côté). Ne recopie pas simplement les tags.
+- raison : une ou deux phrases en français, sans Markdown ni emoji, qui disent concrètement pourquoi CE film répond à CETTE demande. Le résumé de l'histoire est déjà affiché à côté : ne le répète pas, ni le titre, l'année ou la durée. Appuie-toi sur un élément précis (une situation, un personnage, le ton, une scène, le lien avec un film que ${prenom} a aimé ou noté). Interdit : les formules creuses qui iraient à n'importe quel film (« drame inspirant », « récit engagé et émouvant », « lutte marquante », « choix spectaculaire », « captivant », « intense », « incontournable »). Ne recopie pas les tags.
 - intro : une phrase courte qui n'annonce pas de nombre de films, ou "" si rien à ajouter. Si aucun film ne convient vraiment, laisse choix vide et explique-le dans intro.
 - N'invente aucune information.
 
@@ -551,7 +551,8 @@ ${catalogue}`;
   for (const c of resultat.choix || []) if (parId.has(c.id) && !choix.some((x) => x.id === c.id) && choix.length < RECO_FILMS_MAX) choix.push(c);
 
   // Compléments pour les cartes : affiche, acteurs, réalisateurs.
-  const details = choix.length ? await chercherParIds(TABLE_FILMS, choix.map((c) => c.id), [FF.affiche]) : [];
+  const details = choix.length ? await chercherParIds(TABLE_FILMS, choix.map((c) => c.id), [FF.affiche, FF.synopsis]) : [];
+  const synopsisDe = new Map(details.map((d) => [d.id, d.fields[FF.synopsis] || ""]));
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
     return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
@@ -583,6 +584,8 @@ ${catalogue}`;
         vu: !!(a && a.fields[FA.vu]),
         monAvis: avisPublic(a),
         avisFamille: famille(f.id),
+        // L'histoire : le résumé IA (2 phrases), sinon le synopsis TMDb.
+        resume: x[FF.resumeIa] || synopsisDe.get(f.id) || "",
         raison: c.raison,
       };
     }),

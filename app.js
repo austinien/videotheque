@@ -197,7 +197,8 @@ function afficherRecommandation(r) {
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         ligneNotes(f),
         el("div", {}, ...badges),
-        el("p", { class: "reco-raison", textContent: f.raison }),
+        f.resume ? el("p", { class: "reco-resume", textContent: f.resume }) : null,
+        f.raison ? el("p", { class: "reco-raison" }, el("strong", { textContent: "Pourquoi : " }), f.raison) : null,
         blocFamille(f),
         f.id ? blocAvis(f) : null)));
   }

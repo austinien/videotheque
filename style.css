@@ -163,7 +163,9 @@ details.panneau[open] > summary::after { transform: rotate(90deg); }
 .carte-reco img, .carte-reco .sans-affiche { width: 84px; height: 126px; }
 .carte-reco .sans-affiche { display: flex; align-items: center; justify-content: center; font-size: 28px; }
 .reco-titre { font-weight: 700; font-size: 16px; }
-.reco-raison { margin: 8px 0 0; line-height: 1.5; }
+.reco-resume { margin: 8px 0 0; line-height: 1.5; }
+.reco-raison { margin: 6px 0 0; line-height: 1.5; color: var(--texte-doux); }
+.reco-raison strong { color: var(--texte); }
 .carte select, .carte input[type=text] { padding: 8px 10px; font-size: 14px; margin-top: 6px; background: var(--surface); border-radius: 10px; }
 .carte label { display: inline; margin: 0; font-weight: 400; font-size: 14px; }
 .carte input[type=checkbox] { width: auto; accent-color: var(--accent); }
