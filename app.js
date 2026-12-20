@@ -116,6 +116,60 @@ $("chercher").addEventListener("click", async () => {
   }
 });
 
+// ---------- Dictée vocale (Web Speech API, gratuite, intégrée au navigateur) ----------
+// Pas de bouton si le navigateur ne sait pas faire (ex. Firefox) : le micro du clavier du téléphone reste possible.
+(function () {
+  const Reconnaissance = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Reconnaissance) return;
+  const bouton = $("btn-micro");
+  const champ = $("demande");
+  let reco = null;
+  bouton.hidden = false;
+
+  function arreterAffichage() {
+    reco = null;
+    bouton.classList.remove("ecoute");
+    bouton.setAttribute("aria-pressed", "false");
+    bouton.title = "Dicter ma demande";
+  }
+
+  bouton.addEventListener("click", () => {
+    if (reco) { reco.stop(); return; }
+    message("msg-micro", "");
+    const debut = champ.value.trim() ? champ.value.trim() + " " : "";
+    reco = new Reconnaissance();
+    reco.lang = "fr-FR";
+    reco.interimResults = true;
+    reco.continuous = false;
+    reco.maxAlternatives = 1;
+    reco.onresult = (e) => {
+      let texte = "";
+      for (const r of e.results) texte += r[0].transcript;
+      champ.value = (debut + texte).slice(0, champ.maxLength);
+    };
+    reco.onerror = (e) => {
+      const erreurs = {
+        "not-allowed": "Le micro est bloqué. Autorise-le pour ce site dans les réglages du navigateur.",
+        "service-not-allowed": "La dictée n'est pas disponible dans ce navigateur. Utilise le micro du clavier.",
+        "no-speech": "Je n'ai rien entendu, réessaie.",
+        "audio-capture": "Aucun micro détecté.",
+        "network": "La dictée a besoin d'Internet, réessaie.",
+      };
+      if (e.error !== "aborted") message("msg-micro", erreurs[e.error] || "La dictée n'a pas marché, réessaie.");
+    };
+    reco.onend = arreterAffichage;
+    try {
+      reco.start();
+      bouton.classList.add("ecoute");
+      bouton.setAttribute("aria-pressed", "true");
+      bouton.title = "Arrêter la dictée";
+    } catch (e) {
+      arreterAffichage();
+      message("msg-micro", "La dictée n'a pas pu démarrer, réessaie.");
+    }
+  });
+})();
+
 // Réponse JSON { intro, films: [...] } ; l'ancien moteur Make renvoie du texte brut.
 function afficherRecommandation(r) {
   const zone = $("resultat");

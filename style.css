@@ -130,6 +130,17 @@ button.discret:hover { color: var(--texte); filter: none; }
 #resultat { line-height: 1.65; white-space: pre-wrap; }
 #resultat:not(:empty) { margin-top: 18px; padding: 16px; border-radius: 14px; background: var(--surface-2); border-left: 4px solid var(--accent); }
 
+/* ---------- Dictée vocale ---------- */
+.zone-demande { position: relative; }
+.zone-demande textarea { padding-right: 60px; display: block; }
+button.micro {
+  position: absolute; right: 8px; bottom: 8px; width: 44px; height: 44px; margin: 0; padding: 0;
+  border-radius: 50%; font-size: 20px; line-height: 1;
+  background: var(--surface); color: var(--texte); border: 1px solid var(--bordure); box-shadow: var(--ombre);
+}
+button.micro.ecoute { background: var(--accent); color: var(--accent-texte); border-color: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 var(--accent-doux); } 50% { box-shadow: 0 0 0 8px var(--accent-doux); } }
+
 /* ---------- Compte (repliable) ---------- */
 details.panneau > summary { cursor: pointer; list-style: none; font-weight: 700; font-size: 17px; display: flex; align-items: center; justify-content: space-between; }
 details.panneau > summary::-webkit-details-marker { display: none; }
