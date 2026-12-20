@@ -713,6 +713,123 @@ $("filtre-musique").addEventListener("input", dessinerCatalogueMusique);
 // ---------- CDthèque : ajout d'un CD (administrateur, via MusicBrainz) ----------
 $("cd-support").replaceChildren(...SUPPORTS_MUSIQUE.map((s) => el("option", { value: s, textContent: s })));
 
+// MusicBrainz est interrogé depuis le navigateur : il limite à 1 requête par seconde et par adresse IP,
+// et celles de Scaleway sont partagées avec d'autres clients (d'où les « MusicBrainz est occupé »).
+// La fonction Scaleway ne fait plus que trier les résultats et écrire dans Airtable. Si MusicBrainz
+// ne répond pas au navigateur, on repasse par le serveur comme avant.
+const MB = "https://musicbrainz.org/ws/2/";
+const attendreMs = (ms) => new Promise((r) => setTimeout(r, ms));
+let fileMb = Promise.resolve();
+let dernierMb = 0;
+function mbNavigateur(chemin, params = {}) {
+  const p = fileMb.then(async () => {
+    const url = new URL(MB + chemin);
+    for (const [k, v] of Object.entries({ ...params, fmt: "json" })) url.searchParams.set(k, v);
+    for (const relance of [2000, 4000, 0]) {
+      const attente = dernierMb + 1100 - Date.now();
+      if (attente > 0) await attendreMs(attente);
+      dernierMb = Date.now();
+      const r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000) });
+      if (r.status === 404) return null;
+      if ((r.status === 503 || r.status === 429) && relance) { await attendreMs(relance); continue; }
+      if (!r.ok) throw new Error("MusicBrainz " + r.status);
+      return r.json();
+    }
+  });
+  fileMb = p.catch(() => {});
+  return p;
+}
+
+const lucene = (t) => String(t).replace(/([+\-!(){}[\]^"~*?:\\/]|&&|\|\|)/g, "\\$1");
+const codeBarresTexte = (t) => { const c = String(t || "").replace(/[\s-]/g, ""); return /^\d{8,14}$/.test(c) ? c : null; };
+
+// Ne garde que ce que le serveur utilise : la requête reste légère.
+function allegerRelease(r, pistes = false) {
+  const rg = r["release-group"] || {};
+  return {
+    id: r.id, title: r.title, date: r.date, country: r.country, score: r.score, barcode: r.barcode,
+    "artist-credit": (r["artist-credit"] || []).map((c) => ({ name: c.name, joinphrase: c.joinphrase, artist: c.artist && { id: c.artist.id, name: c.artist.name } })),
+    "release-group": { id: rg.id, title: rg.title, "first-release-date": rg["first-release-date"], "primary-type": rg["primary-type"], "secondary-types": rg["secondary-types"] },
+    "label-info": (r["label-info"] || []).slice(0, 3).map((l) => ({ label: l.label && { name: l.label.name } })),
+    genres: (r.genres || []).map((g) => ({ name: g.name })),
+    "cover-art-archive": { front: !!(r["cover-art-archive"] && r["cover-art-archive"].front) },
+    media: (r.media || []).map((m) => ({ format: m.format, title: m.title, tracks: pistes ? (m.tracks || []).map((t) => ({ number: t.number || String(t.position || ""), title: t.title, length: t.length })) : [] })),
+  };
+}
+
+async function releasesMb({ codeBarres, q, artiste }) {
+  const parties = [];
+  if (codeBarres) parties.push("barcode:" + codeBarres);
+  else if (q) parties.push("release:(" + lucene(q) + ")");
+  if (artiste) parties.push("artist:(" + lucene(artiste) + ")");
+  if (!parties.length) return [];
+  const d = await mbNavigateur("release", { query: parties.join(" AND "), limit: "25" });
+  return ((d && d.releases) || []).map((r) => allegerRelease(r));
+}
+
+// Même enchaînement que le serveur : code-barres, puis titre + artiste (sauf « Various Artists »), puis titre seul.
+const artisteUtile = (a) => (a && !/^various artists$/i.test(a) ? a : "");
+async function releasesDisque(lu) {
+  let rel = [];
+  const artiste = artisteUtile(lu.artiste);
+  if (lu.codeBarres) rel = await releasesMb({ codeBarres: lu.codeBarres });
+  if (!rel.length && (lu.titre || artiste)) rel = await releasesMb({ q: lu.titre || "", artiste });
+  if (!rel.length && lu.titre && artiste) rel = await releasesMb({ q: lu.titre });
+  return rel;
+}
+
+// Secours : la recherche par le serveur, comme avant.
+async function candidatsServeur(lu) {
+  if (lu.codeBarres && !lu.titre) return (await api("/musique-chercher", { methode: "POST", corps: { q: lu.codeBarres } })).candidats;
+  const corps = { q: lu.titre || "", artiste: artisteUtile(lu.artiste) };
+  let r = await api("/musique-chercher", { methode: "POST", corps });
+  if (!r.candidats.length && corps.artiste && corps.q) r = await api("/musique-chercher", { methode: "POST", corps: { q: corps.q } });
+  return r.candidats;
+}
+
+// Cherche plusieurs disques : MusicBrainz par le navigateur, puis un seul appel au serveur pour tout trier
+// et repérer ce qui est déjà dans la CDthèque. Renvoie [{ candidats, erreur }] dans l'ordre.
+async function chercherDisques(lus, limite = 3, suivi = () => {}) {
+  const res = lus.map(() => ({ candidats: [], erreur: null }));
+  const groupes = [], index = [];
+  for (const [i, lu] of lus.entries()) {
+    suivi(i);
+    try {
+      groupes.push(await releasesDisque(lu));
+      index.push(i);
+    } catch {
+      try {
+        res[i].candidats = await candidatsServeur(lu);
+      } catch (e) {
+        res[i].erreur = e.message;
+      }
+    }
+  }
+  for (let k = 0; k < groupes.length; k += 20) {
+    const { groupes: c } = await api("/musique-candidats", { methode: "POST", corps: { groupes: groupes.slice(k, k + 20), limite } });
+    c.forEach((cands, j) => { res[index[k + j]].candidats = cands; });
+  }
+  return res;
+}
+
+// Élément d'import avec la fiche complète lue par le navigateur (sinon le serveur la relit lui-même).
+async function elementImport(releaseId, support, extra = {}) {
+  const e = { releaseId, support, ...extra };
+  try {
+    const r = await mbNavigateur("release/" + releaseId, { inc: "artist-credits labels recordings release-groups genres" });
+    if (!r) return e;
+    e.release = allegerRelease(r, true);
+    const rg = r["release-group"];
+    if (!(r.genres || []).length && rg && rg.id) {
+      const g = await mbNavigateur("release-group/" + rg.id, { inc: "genres" }).catch(() => null);
+      e.genresRg = ((g && g.genres) || []).map((x) => ({ name: x.name }));
+    }
+  } catch {
+    delete e.release;
+  }
+  return e;
+}
+
 async function chercherCd() {
   const q = $("cd-titre").value.trim(), artiste = $("cd-artiste").value.trim();
   if (q.length < 2 && artiste.length < 2) return message("msg-cd", "Tape un titre, un artiste ou un code-barres.");
@@ -722,7 +839,10 @@ async function chercherCd() {
   lignesCd = [];
   dessinerLignesCd();
   try {
-    const r = await api("/musique-chercher", { methode: "POST", corps: { q, artiste } });
+    const codeBarres = codeBarresTexte(q);
+    const [res] = await chercherDisques([codeBarres ? { codeBarres } : { titre: q, artiste }], 8);
+    if (res.erreur) return message("msg-cd", res.erreur);
+    const r = { codeBarres, candidats: res.candidats };
     if (!r.candidats.length) return message("msg-cd", r.codeBarres ? "Ce code-barres n'est pas connu de MusicBrainz. Essaie avec le titre et l'artiste." : "Rien trouvé. Vérifie l'orthographe ou essaie sans l'artiste.");
     message("msg-cd", "");
     $("cd-candidats").replaceChildren(...r.candidats.map(carteCandidatCd));
@@ -752,7 +872,8 @@ function carteCandidatCd(c) {
     }
     bouton.disabled = true;
     try {
-      const { resultats: [r] } = await api("/musique-importer", { methode: "POST", corps: { elements: [{ releaseId: c.releaseId, support, emplacement: $("cd-emplacement").value.trim(), doublon: confirmer }] } });
+      const element = await elementImport(c.releaseId, support, { emplacement: $("cd-emplacement").value.trim(), doublon: confirmer });
+      const { resultats: [r] } = await api("/musique-importer", { methode: "POST", corps: { elements: [element] } });
       if (r.statut === "erreur" || r.statut === "doublon") {
         etat.replaceChildren(el("span", { class: "badge alerte", textContent: r.message }));
         bouton.disabled = false;
@@ -795,7 +916,7 @@ async function codesBarresLocaux(fichier) {
 }
 
 // Résultats d'une photo : une ligne par disque lu, avec l'album choisi (coché) parmi les candidats.
-// « Ajouter la sélection » envoie tout d'un coup (par paquets de 5 : MusicBrainz est relu à 1 requête par seconde).
+// « Ajouter la sélection » lit chaque fiche sur MusicBrainz (1 par seconde), puis envoie par paquets de 10.
 let lignesCd = [];
 let numeroLigneCd = 0;
 
@@ -824,11 +945,9 @@ async function reessayerLigne(ligne, bouton) {
   bouton.disabled = true;
   bouton.textContent = "Je cherche…";
   try {
-    const corps = ligne.lu.codeBarres && !ligne.lu.titre ? { q: ligne.lu.codeBarres } : { q: ligne.lu.titre || "", artiste: ligne.lu.artiste && !/^various artists$/i.test(ligne.lu.artiste) ? ligne.lu.artiste : "" };
-    let r = await api("/musique-chercher", { methode: "POST", corps });
-    if (!r.candidats.length && corps.artiste && corps.q) r = await api("/musique-chercher", { methode: "POST", corps: { q: corps.q } });
+    const [r] = await chercherDisques([ligne.lu]);
     ligne.candidats = r.candidats;
-    ligne.erreur = r.candidats.length ? null : "Toujours rien sur MusicBrainz : tape le titre plus haut.";
+    ligne.erreur = r.erreur || (r.candidats.length ? null : "Toujours rien sur MusicBrainz : tape le titre plus haut.");
     choisirParDefaut(ligne);
   } catch (e) {
     ligne.erreur = e.message;
@@ -890,11 +1009,16 @@ $("btn-ajouter-cds").addEventListener("click", async () => {
   const emplacement = $("cd-emplacement").value.trim();
   let ajoutes = 0, echecs = 0;
   try {
-    for (let i = 0; i < aFaire.length; i += 5) {
-      const paquet = aFaire.slice(i, i + 5);
-      message("msg-cd", "Ajout en cours… " + i + " sur " + aFaire.length, true);
+    for (let i = 0; i < aFaire.length; i += 10) {
+      const paquet = aFaire.slice(i, i + 10);
       try {
-        const { resultats } = await api("/musique-importer", { methode: "POST", corps: { elements: paquet.map((l) => ({ releaseId: l.choix, support: supportLigne(l), emplacement })) } });
+        const elements = [];
+        for (const [k, l] of paquet.entries()) {
+          message("msg-cd", "Je lis les fiches MusicBrainz… " + (i + k + 1) + " sur " + aFaire.length, true);
+          elements.push(await elementImport(l.choix, supportLigne(l), { emplacement }));
+        }
+        message("msg-cd", "J'enregistre dans la CDthèque…", true);
+        const { resultats } = await api("/musique-importer", { methode: "POST", corps: { elements } });
         resultats.forEach((r, k) => {
           const ok = r.statut === "album_et_exemplaire" || r.statut === "exemplaire";
           paquet[k].resultat = { ok, texte: ok ? "Ajouté ✓" : r.message || "Non ajouté" };
@@ -923,19 +1047,19 @@ async function photoCd(fichier) {
     const codes = await codesBarresLocaux(fichier);
     if (codes.length) {
       message("msg-cd", "Code-barres lu par le téléphone, je cherche sur MusicBrainz…", true);
-      for (const code of codes) {
-        const r = await api("/musique-chercher", { methode: "POST", corps: { q: code } });
-        if (r.candidats.length) lignesCd.push(nouvelleLigneCd({ codeBarres: code }, r.candidats));
-      }
+      const res = await chercherDisques(codes.slice(0, 20).map((code) => ({ codeBarres: code })));
+      res.forEach((r, i) => { if (r.candidats.length) lignesCd.push(nouvelleLigneCd({ codeBarres: codes[i] }, r.candidats)); });
       if (lignesCd.length) {
         message("msg-cd", "");
         return dessinerLignesCd();
       }
     }
     message("msg-cd", (codes.length ? "Code-barres inconnu de MusicBrainz, " : "") + "je lis la photo… (20 secondes à 1 minute)", true);
-    const r = await api("/musique-analyser-photo", { methode: "POST", corps: { image: await preparerPhoto(fichier) } });
+    const r = await api("/musique-analyser-photo", { methode: "POST", corps: { image: await preparerPhoto(fichier), rechercher: false } });
     if (!r.disques.length) return message("msg-cd", "Je n'ai rien pu lire sur cette photo. Essaie plus près, ou tape le titre.");
     const jetons = r.jetons ? " (" + (r.jetons.entree + r.jetons.sortie) + " jetons)" : "";
+    const trouves = await chercherDisques(r.disques.map((d) => d.lu), 3, (i) => message("msg-cd", r.disques.length + " disques lus" + jetons + ". Je cherche sur MusicBrainz… " + (i + 1) + " sur " + r.disques.length, true));
+    r.disques.forEach((d, i) => Object.assign(d, trouves[i]));
     const nonTrouves = r.disques.filter((d) => !d.candidats.length).length;
     message("msg-cd", r.disques.length + (r.disques.length > 1 ? " disques lus" : " disque lu") + jetons + ". Décoche ce qui ne va pas, puis « Ajouter la sélection »." + (nonTrouves ? " " + nonTrouves + " à réessayer." : ""), true);
     lignesCd = r.disques.map((d) => nouvelleLigneCd(d.lu, d.candidats, {

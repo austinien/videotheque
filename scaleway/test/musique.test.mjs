@@ -332,3 +332,53 @@ test("dans un même lot, le 2e exemplaire du même support est un doublon sans c
   const { resultats } = lire(await appel("musique-importer", { elements: [{ releaseId: REL_BREL_FR, support: "CD" }, { releaseId: REL_BREL_DE, support: "CD" }] }));
   assert.deepEqual(resultats.map((r) => r.statut), ["album_et_exemplaire", "doublon"]);
 });
+
+// ----- MusicBrainz interrogé par le navigateur (adresse IP de la maison) -----
+
+test("candidats à partir de recherches faites par le navigateur, sans appeler MusicBrainz", async () => {
+  assert.equal((await appel("musique-candidats", { groupes: [[RELEASES[REL_BREL_FR]]] }, JULIEN)).statusCode, 403);
+  const r = await appel("musique-candidats", { groupes: [
+    [{ ...RELEASES[REL_BREL_DE], score: 100 }, { ...RELEASES[REL_BREL_FR], score: 99, champInconnu: "x".repeat(5000) }],
+    [],
+    [{ ...RELEASES[REL_BO], score: 90 }, { id: "pas-un-mbid" }, null],
+  ] });
+  assert.equal(r.statusCode, 200);
+  const { groupes } = lire(r);
+  assert.equal(groupes.length, 3);
+  assert.equal(groupes[0][0].releaseId, REL_BREL_FR); // édition française préférée, comme côté serveur
+  assert.equal(groupes[0][0].label, "Barclay");
+  assert.deepEqual(groupes[1], []);
+  assert.equal(groupes[2].length, 1);
+  assert.equal(groupes[2][0].type, "Bande originale");
+  assert.equal(appelsMb.length, 0);
+  assert.equal((await appel("musique-candidats", { groupes: [] })).statusCode, 400);
+  assert.equal((await appel("musique-candidats", { groupes: Array(21).fill([]) })).statusCode, 400);
+});
+
+test("photo sans recherche serveur : le navigateur cherchera lui-même", async () => {
+  const { disques } = lire(await appel("musique-analyser-photo", { image: IMAGE, rechercher: false }));
+  assert.equal(disques.length, 2);
+  assert.deepEqual(disques.map((d) => d.candidats), [[], []]);
+  assert.equal(appelsMb.length, 0);
+});
+
+test("import avec la fiche lue par le navigateur : aucun appel MusicBrainz côté serveur", async () => {
+  const { resultats } = lire(await appel("musique-importer", { elements: [
+    { releaseId: REL_BREL_FR, support: "CD", release: RELEASES[REL_BREL_FR] },
+    { releaseId: REL_BO, support: "Coffret CD", release: RELEASES[REL_BO], genresRg: [{ name: "film score" }] },
+  ] }));
+  assert.deepEqual(resultats.map((r) => r.statut), ["album_et_exemplaire", "album_et_exemplaire"]);
+  assert.equal(appelsMb.length, 0);
+  const albums = Object.values(tables.ALBUMS);
+  assert.equal(albums[0].Pistes, "1. Jaurès (3:03)\n2. Les Marquises (4:01)");
+  assert.deepEqual(albums[0].Genres, ["Chanson française", "Pop"]);
+  assert.equal(albums[0].Pochette[0].url, `https://coverartarchive.org/release/${REL_BREL_FR}/front-500`);
+  assert.deepEqual(albums[1].Genres, ["Bande originale"]);
+  assert.equal(Object.values(tables.EXEMPLAIRES_MUSIQUE)[0]["Code-barres"], "042281646721");
+});
+
+test("import : fiche du navigateur qui ne correspond pas à l'ID refusée", async () => {
+  const r = await appel("musique-importer", { elements: [{ releaseId: REL_BO, support: "CD", release: RELEASES[REL_BREL_FR] }] });
+  assert.equal(r.statusCode, 400);
+  assert.equal(Object.keys(tables.ALBUMS).length, 0);
+});
