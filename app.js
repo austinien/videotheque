@@ -580,3 +580,14 @@ $("btn-vider").addEventListener("click", () => { lignesImport = []; numeroPhoto 
     if (!membreConnecte && $("ecran-connexion").hidden) afficherConnexion();
   }
 })();
+
+// ---------- Application installable (PWA) ----------
+// Le service worker ne met en cache que les fichiers du site, jamais l'API ni Google (voir sw.js).
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then((reg) => {
+      // Une app installée peut rester ouverte des jours : on vérifie les mises à jour à chaque retour.
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") reg.update().catch(() => {}); });
+    }).catch(() => {});
+  });
+}
