@@ -7,6 +7,7 @@ const GOOGLE_CLIENT_ID = "954999876781-rqpp07n2mmjb1l65ri3f0sp9fpe6pvpk.apps.goo
 
 const $ = (id) => document.getElementById(id);
 const CLE_JETON = "videotheque.jeton";
+const CLE_ONGLET = "videotheque.onglet";
 let membreConnecte = null;
 
 // ---------- Appels API ----------
@@ -43,11 +44,16 @@ function afficherApp(membre) {
   $("ecran-app").hidden = false;
   $("bonjour").replaceChildren("Bonjour ", el("strong", { textContent: membre.prenom }), " 👋");
   $("bloc-import").hidden = !membre.admin;
+  $("bloc-ajout-cd").hidden = !membre.admin;
+  choisirOnglet(localStorage.getItem(CLE_ONGLET) === "musique" ? "musique" : "films");
 }
 
 function deconnecterLocalement(texte) {
   localStorage.removeItem(CLE_JETON);
   membreConnecte = null;
+  catalogueMusique = null;
+  $("grille-musique").replaceChildren();
+  $("cd-candidats").replaceChildren();
   $("resultat").textContent = "";
   $("resultat").className = "";
   afficherConnexion();
@@ -572,6 +578,173 @@ $("btn-notes-imdb").addEventListener("click", async () => {
 $("btn-vider").addEventListener("click", () => { lignesImport = []; numeroPhoto = 0; dessinerCartes(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
+// ---------- Onglets Films / Musique ----------
+function choisirOnglet(nom) {
+  const musique = nom === "musique";
+  $("vue-films").hidden = musique;
+  $("vue-musique").hidden = !musique;
+  $("onglet-films").setAttribute("aria-selected", String(!musique));
+  $("onglet-musique").setAttribute("aria-selected", String(musique));
+  localStorage.setItem(CLE_ONGLET, nom);
+  if (musique && !catalogueMusique && !chargementMusique) chargerCatalogueMusique();
+}
+$("onglet-films").addEventListener("click", () => choisirOnglet("films"));
+$("onglet-musique").addEventListener("click", () => choisirOnglet("musique"));
+
+// ---------- CDthèque : catalogue (filtré et trié dans le navigateur) ----------
+const SUPPORTS_MUSIQUE = ["CD", "Vinyle", "Coffret CD", "Cassette", "SACD"]; // = options du champ Support (EXEMPLAIRES_MUSIQUE)
+let catalogueMusique = null;
+let chargementMusique = false;
+
+const sansAccents = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const triFr = (a, b) => a.localeCompare(b, "fr", { sensitivity: "base" });
+
+async function chargerCatalogueMusique() {
+  chargementMusique = true;
+  message("msg-musique", "");
+  $("compte-musique").textContent = "Chargement de la CDthèque…";
+  try {
+    const { albums } = await api("/musique-catalogue");
+    catalogueMusique = albums;
+    remplirFiltresMusique();
+    dessinerCatalogueMusique();
+  } catch (e) {
+    $("compte-musique").textContent = "";
+    message("msg-musique", e.message);
+  } finally {
+    chargementMusique = false;
+  }
+}
+
+function remplirFiltresMusique() {
+  const remplir = (id, valeurs, tous) => {
+    const sel = $(id), actuel = sel.value;
+    sel.replaceChildren(el("option", { value: "", textContent: tous }), ...valeurs.map((v) => el("option", { value: v, textContent: v })));
+    sel.value = valeurs.includes(actuel) ? actuel : "";
+  };
+  remplir("genre-musique", [...new Set(catalogueMusique.flatMap((a) => a.genres))].sort(triFr), "Tous les genres");
+  remplir("support-musique", [...new Set(catalogueMusique.flatMap((a) => a.exemplaires.map((x) => x.support)).filter(Boolean))].sort(triFr), "Tous les supports");
+}
+
+function dessinerCatalogueMusique() {
+  if (!catalogueMusique) return;
+  const mots = sansAccents($("filtre-musique").value).split(/\s+/).filter(Boolean);
+  const genre = $("genre-musique").value, support = $("support-musique").value, tri = $("tri-musique").value;
+  const texte = (a) => sansAccents([a.titre, ...a.artistes, a.annee, a.label, ...a.genres, ...a.tags, ...a.exemplaires.map((x) => x.emplacement)].join(" "));
+  const premierArtiste = (a) => a.artistes[0] || "";
+  const liste = catalogueMusique
+    .filter((a) => (!genre || a.genres.includes(genre)) && (!support || a.exemplaires.some((x) => x.support === support)))
+    .filter((a) => { const t = texte(a); return mots.every((m) => t.includes(m)); })
+    .sort((a, b) =>
+      tri === "titre" ? triFr(a.titre, b.titre)
+      : tri === "annee" ? (b.annee || 0) - (a.annee || 0) || triFr(a.titre, b.titre)
+      : tri === "ajout" ? String(b.ajout || "").localeCompare(String(a.ajout || ""))
+      : triFr(premierArtiste(a), premierArtiste(b)) || (a.annee || 0) - (b.annee || 0));
+  const total = catalogueMusique.length;
+  $("compte-musique").textContent = !total ? "La CDthèque est vide pour l'instant."
+    : liste.length === total ? total + (total > 1 ? " albums" : " album")
+    : liste.length + " sur " + total + " albums";
+  $("grille-musique").replaceChildren(...liste.map(carteAlbum));
+}
+
+function carteAlbum(a) {
+  const pochette = a.pochette ? el("img", { alt: "", src: a.pochette, loading: "lazy" }) : el("div", { class: "sans-pochette", textContent: "🎵" });
+  if (a.pochette) pochette.addEventListener("error", () => pochette.replaceWith(el("div", { class: "sans-pochette", textContent: "🎵" })), { once: true });
+  const lieux = a.exemplaires.map((x) => [x.support, x.emplacement].filter(Boolean).join(" · ") + (x.pretA ? " (prêté à " + x.pretA + ")" : ""));
+  const details = el("div", { class: "details-album", hidden: true },
+    a.type && a.type !== "Album" ? el("span", { class: "badge", textContent: a.type }) : null,
+    ...a.genres.map((g) => el("span", { class: "badge", textContent: g })),
+    ...a.tags.map((g) => el("span", { class: "badge ok", textContent: g })),
+    a.label || a.duree ? el("div", { class: "lu", textContent: [a.label, a.duree ? a.duree + " min" : null].filter(Boolean).join(" · ") }) : null,
+    a.pistes ? el("pre", { class: "pistes", textContent: a.pistes }) : null);
+  const bouton = el("button", { type: "button", class: "album", "aria-expanded": "false" },
+    pochette,
+    el("span", { class: "album-titre", textContent: a.titre }),
+    el("span", { class: "lu", textContent: [a.artistes.join(", "), a.annee].filter(Boolean).join(" · ") }),
+    ...lieux.map((l) => el("span", { class: "album-lieu", textContent: l })));
+  const carte = el("div", { class: "carte-album" }, bouton, details);
+  bouton.addEventListener("click", () => {
+    const ouvert = details.hidden;
+    details.hidden = !ouvert;
+    carte.classList.toggle("ouverte", ouvert);
+    bouton.setAttribute("aria-expanded", String(ouvert));
+  });
+  return carte;
+}
+
+for (const id of ["genre-musique", "support-musique", "tri-musique"]) $(id).addEventListener("change", dessinerCatalogueMusique);
+$("filtre-musique").addEventListener("input", dessinerCatalogueMusique);
+
+// ---------- CDthèque : ajout d'un CD (administrateur, via MusicBrainz) ----------
+$("cd-support").replaceChildren(...SUPPORTS_MUSIQUE.map((s) => el("option", { value: s, textContent: s })));
+
+async function chercherCd() {
+  const q = $("cd-titre").value.trim(), artiste = $("cd-artiste").value.trim();
+  if (q.length < 2 && artiste.length < 2) return message("msg-cd", "Tape un titre, un artiste ou un code-barres.");
+  const bouton = $("btn-chercher-cd");
+  bouton.disabled = true;
+  message("msg-cd", "Je cherche sur MusicBrainz…", true);
+  $("cd-candidats").replaceChildren();
+  try {
+    const r = await api("/musique-chercher", { methode: "POST", corps: { q, artiste } });
+    if (!r.candidats.length) return message("msg-cd", r.codeBarres ? "Ce code-barres n'est pas connu de MusicBrainz. Essaie avec le titre et l'artiste." : "Rien trouvé. Vérifie l'orthographe ou essaie sans l'artiste.");
+    message("msg-cd", "");
+    $("cd-candidats").replaceChildren(...r.candidats.map(carteCandidatCd));
+  } catch (e) {
+    message("msg-cd", e.message);
+  } finally {
+    bouton.disabled = false;
+  }
+}
+
+function carteCandidatCd(c) {
+  const img = el("img", { alt: "", src: c.pochette, loading: "lazy" });
+  img.addEventListener("error", () => img.replaceWith(el("div", { class: "sans-affiche", textContent: "🎵" })), { once: true });
+  const infos = [c.annee, c.format, c.pays, c.label].filter(Boolean).join(" · ");
+  const deja = c.dejaDansLaBase;
+  const lieux = deja ? deja.exemplaires.map((x) => [x.support, x.emplacement].filter(Boolean).join(", ")).join(" ; ") : "";
+  const etat = el("div", {});
+  const bouton = el("button", { type: "button", class: "petit", textContent: "➕ Ajouter" });
+  let confirmer = false;
+  bouton.addEventListener("click", async () => {
+    const support = $("cd-support").value;
+    if (!confirmer && deja && deja.exemplaires.some((x) => x.support === support)) {
+      confirmer = true;
+      bouton.textContent = "Oui, c'est un 2e exemplaire";
+      etat.replaceChildren(el("span", { class: "badge alerte", textContent: "Déjà en " + support + " : reclique pour confirmer" }));
+      return;
+    }
+    bouton.disabled = true;
+    try {
+      const { resultats: [r] } = await api("/musique-importer", { methode: "POST", corps: { elements: [{ releaseId: c.releaseId, support, emplacement: $("cd-emplacement").value.trim(), doublon: confirmer }] } });
+      if (r.statut === "erreur" || r.statut === "doublon") {
+        etat.replaceChildren(el("span", { class: "badge alerte", textContent: r.message }));
+        bouton.disabled = false;
+        return;
+      }
+      etat.replaceChildren(el("span", { class: "badge ok", textContent: r.statut === "album_et_exemplaire" ? "Ajouté à la CDthèque ✓" : "Exemplaire ajouté ✓" }));
+      bouton.hidden = true;
+      catalogueMusique = null; // rechargé à l'affichage suivant
+      chargerCatalogueMusique();
+    } catch (e) {
+      etat.replaceChildren(el("span", { class: "badge alerte", textContent: e.message }));
+      bouton.disabled = false;
+    }
+  });
+  return el("div", { class: "carte" }, img,
+    el("div", { class: "corps" },
+      el("div", { class: "reco-titre", textContent: c.titre }),
+      el("div", { class: "lu", textContent: c.artistes }),
+      infos ? el("div", { class: "lu", textContent: infos }) : null,
+      el("div", {},
+        c.type !== "Album" ? el("span", { class: "badge", textContent: c.type }) : null,
+        deja ? el("span", { class: "badge alerte", textContent: "Déjà dans la CDthèque" + (lieux ? " (" + lieux + ")" : "") }) : el("span", { class: "badge ok", textContent: "Nouvel album" })),
+      bouton, etat));
+}
+
+$("btn-chercher-cd").addEventListener("click", chercherCd);
+for (const id of ["cd-titre", "cd-artiste"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); chercherCd(); } });
+
 (async () => {
   if (!localStorage.getItem(CLE_JETON)) return afficherConnexion();
   try {

@@ -20,6 +20,8 @@
 //   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
 //   TMDB_TOKEN          jeton de lecture TMDb (v4 « API Read Access Token »)
 //   OMDB_API_KEY        clé OMDb (gratuite, 1000 appels/jour) pour les notes IMDb et Metacritic
+// CDthèque (aucun secret : MusicBrainz est public et sans clé) :
+//   MUSICBRAINZ_UA      User-Agent envoyé à MusicBrainz (obligatoire chez eux), défaut « MaVideotheque/1.0 (+dépôt GitHub) »
 
 import crypto from "node:crypto";
 
@@ -103,6 +105,10 @@ async function handle(event) {
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
     if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
     if (route === "chercher-film" && methode === "POST") return json(200, await chercherFilm(session, lireCorps(event)));
+    // CDthèque
+    if (route === "musique-catalogue" && methode === "GET") return json(200, await catalogueMusique());
+    if (route === "musique-chercher" && methode === "POST") return json(200, await chercherCd(session, lireCorps(event)));
+    if (route === "musique-importer" && methode === "POST") return json(200, await importerCd(session, lireCorps(event, 16384)));
 
     return json(404, { erreur: "Route inconnue" });
   } catch (e) {
@@ -1370,5 +1376,333 @@ async function mettreAJourNotes(session) {
   return { misAJour, sansNote, restants: aFaire.length - traites, arret: quota };
 }
 
+// =====================================================================
+// ---------- CDthèque (tables ARTISTES, ALBUMS, EXEMPLAIRES_MUSIQUE) ----------
+// =====================================================================
+// GET  /musique-catalogue                    → tout le catalogue (tout membre connecté)
+// POST /musique-chercher { q, artiste? }      → candidats MusicBrainz (admin) ; q = titre ou code-barres
+// POST /musique-importer { elements: [{ releaseId, support, emplacement?, edition?, doublon? }] } (admin)
+//      → relit MusicBrainz côté serveur, crée ARTISTES / ALBUM si besoin (dédoublonnage par ID MusicBrainz
+//        du « release group »), puis l'EXEMPLAIRE. N'utilise ni OpenAI ni TMDb : aucun coût.
+// MusicBrainz : gratuit, sans clé, 1 requête par seconde et User-Agent identifiable obligatoires.
+
+const TABLE_ALBUMS = "ALBUMS";
+const TABLE_ARTISTES = "ARTISTES";
+const TABLE_EX_MUSIQUE = "EXEMPLAIRES_MUSIQUE";
+const FAL = {
+  titre: "Titre", artistes: "Artistes", annee: "Année", pochette: "Pochette", genres: "Genres", type: "Type",
+  label: "Label", pistes: "Pistes", duree: "Durée", tags: "Tags / ambiance", resumeIa: "Résumé IA",
+  idMb: "ID MusicBrainz", aVerifier: "À vérifier", exemplaires: "Exemplaires",
+};
+const FAR = { nom: "Nom", idMb: "ID MusicBrainz" };
+const FEM = {
+  nom: "Exemplaire", album: "Album", support: "Support", edition: "Édition", codeBarres: "Code-barres",
+  idRelease: "ID MusicBrainz release", emplacement: "Emplacement", pretA: "Prêté à", notes: "Notes",
+};
+const SUPPORTS_MUSIQUE = ["CD", "Vinyle", "Coffret CD", "Cassette", "SACD"]; // = options du champ Support
+const IMPORT_CD_MAX = 10; // 1 à 2 appels MusicBrainz par album, à 1 par seconde
+const MBID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ARTISTES_DIVERS = "89ad4ac3-39f7-470e-963a-56509c546377"; // « Various Artists » chez MusicBrainz
+
+// Genres MusicBrainz (anglais, très détaillés) → options du champ Genres d'ALBUMS. Le reste est ignoré.
+const GENRES_MUSIQUE = [
+  [/metal/, "Métal"],
+  [/hip ?hop|rap\b|trap/, "Hip-hop"],
+  [/soul|r&b|rhythm and blues|funk|motown/, "Soul / R&B"],
+  [/blues/, "Blues"],
+  [/jazz|swing|bebop/, "Jazz"],
+  [/classical|baroque|opera|symphon|romantic|chamber|choral/, "Classique"],
+  [/soundtrack|film score|score/, "Bande originale"],
+  [/children/, "Enfants"],
+  [/chanson|variété|french pop/, "Chanson française"],
+  [/electro|house|techno|trance|ambient|drum and bass|dance|disco|synth/, "Électronique"],
+  [/reggae|ska|dub\b/, "Reggae"],
+  [/folk|country|bluegrass|singer-songwriter/, "Folk"],
+  [/world|latin|african|afro|bossa|salsa|celtic|flamenco|fado|samba/, "Musiques du monde"],
+  [/rock|punk|grunge|indie|alternative|new wave|britpop/, "Rock"],
+  [/pop/, "Pop"],
+];
+function genresMusique(liste) {
+  const out = new Set();
+  for (const g of liste || []) {
+    const nom = String(g.name || g).toLowerCase();
+    const trouve = GENRES_MUSIQUE.find(([re]) => re.test(nom));
+    if (trouve) out.add(trouve[1]);
+  }
+  return [...out].slice(0, 4);
+}
+
+function typeAlbum(rg) {
+  const sec = (rg && rg["secondary-types"]) || [];
+  if (sec.includes("Soundtrack")) return "Bande originale";
+  if (sec.includes("Compilation")) return "Compilation";
+  if (sec.includes("Live")) return "Live";
+  const p = rg && rg["primary-type"];
+  if (p === "Single" || p === "EP") return "Single / EP";
+  return "Album";
+}
+
+// ----- Appels MusicBrainz, espacés d'au moins 1,1 s dans une même instance -----
+let dernierAppelMb = 0;
+const attendre = (ms) => new Promise((r) => setTimeout(r, ms));
+async function musicbrainz(chemin, params = {}) {
+  const delai = dernierAppelMb + Number(env("MUSICBRAINZ_DELAI_MS", 1100)) - Date.now();
+  if (delai > 0) await attendre(delai);
+  dernierAppelMb = Date.now();
+  const url = new URL(`https://musicbrainz.org/ws/2/${chemin}`);
+  for (const [k, v] of Object.entries({ ...params, fmt: "json" })) url.searchParams.set(k, v);
+  const r = await fetch(url, {
+    headers: { "User-Agent": env("MUSICBRAINZ_UA", "MaVideotheque/1.0 ( https://github.com/austinien/videotheque )"), Accept: "application/json" },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (r.status === 404) return null;
+  if (r.status === 503 || r.status === 429) throw new HttpError(503, "MusicBrainz est occupé, réessaie dans quelques secondes");
+  if (!r.ok) {
+    console.error("MusicBrainz", chemin.split("?")[0], r.status);
+    throw new HttpError(502, "MusicBrainz n'a pas répondu");
+  }
+  return r.json();
+}
+
+// Échappe un texte pour la syntaxe de recherche Lucene de MusicBrainz.
+const lucene = (s) => String(s).replace(/([+\-!(){}[\]^"~*?:\\/]|&&|\|\|)/g, "\\$1");
+const nomArtistes = (credit) => (credit || []).map((c) => (c.name || (c.artist && c.artist.name) || "") + (c.joinphrase || "")).join("").trim();
+const pochetteRg = (rgId, taille = 250) => `https://coverartarchive.org/release-group/${rgId}/front-${taille}`;
+
+function formatDisques(media) {
+  const n = new Map();
+  for (const m of media || []) {
+    const f = m.format || "?";
+    n.set(f, (n.get(f) || 0) + 1);
+  }
+  return [...n].map(([f, k]) => (k > 1 ? `${k} × ${f}` : f)).join(" + ");
+}
+
+// Albums déjà présents : Map(ID release group → { albumId, titre, exIds }).
+async function albumsParMbid(ids) {
+  const res = new Map();
+  const uniques = [...new Set(ids.filter((id) => MBID.test(id)))];
+  for (let i = 0; i < uniques.length; i += 30) {
+    const lot = uniques.slice(i, i + 30);
+    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map((id) => `{${FAL.idMb}}=${chaineFormule(id)}`)), [FAL.titre, FAL.idMb, FAL.exemplaires]);
+    for (const r of recs) res.set(r.fields[FAL.idMb], { albumId: r.id, titre: r.fields[FAL.titre], exIds: r.fields[FAL.exemplaires] || [] });
+  }
+  return res;
+}
+
+async function supportsDesExemplaires(exIds) {
+  const parId = new Map();
+  for (let i = 0; i < exIds.length; i += 40) {
+    const lot = exIds.slice(i, i + 40);
+    const recs = await chercherTout(TABLE_EX_MUSIQUE, ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)), [FEM.support, FEM.emplacement]);
+    for (const r of recs) parId.set(r.id, { support: r.fields[FEM.support] || null, emplacement: r.fields[FEM.emplacement] || null });
+  }
+  return parId;
+}
+
+// ----- /musique-chercher -----
+async function chercherCd(session, corps) {
+  exigerAdmin(session);
+  const q = typeof corps.q === "string" ? corps.q.trim().slice(0, 120) : "";
+  const artiste = typeof corps.artiste === "string" ? corps.artiste.trim().slice(0, 120) : "";
+  const chiffres = q.replace(/[\s-]/g, "");
+  const codeBarres = /^\d{8,14}$/.test(chiffres) ? chiffres : null;
+  if (!codeBarres && q.length < 2 && artiste.length < 2) throw new HttpError(400, "Tape un titre, un artiste ou un code-barres");
+
+  const parties = [];
+  if (codeBarres) parties.push(`barcode:${codeBarres}`);
+  else if (q) parties.push(`release:(${lucene(q)})`);
+  if (artiste) parties.push(`artist:(${lucene(artiste)})`);
+  const data = await musicbrainz("release", { query: parties.join(" AND "), limit: "25" });
+  const releases = (data && data.releases) || [];
+
+  // Une ligne par album (release group), en gardant l'édition la plus pertinente, de préférence un CD français.
+  const parRg = new Map();
+  for (const r of releases) {
+    const rg = r["release-group"];
+    if (!rg || !MBID.test(rg.id || "")) continue;
+    const bonus = (r.country === "FR" ? 2 : 0) + ((r.media || []).some((m) => /CD/.test(m.format || "")) ? 1 : 0);
+    const score = (r.score || 0) + bonus;
+    const actuel = parRg.get(rg.id);
+    if (actuel && actuel.score >= score) continue;
+    parRg.set(rg.id, { score, r, rg });
+  }
+  const lignes = [...parRg.values()].sort((a, b) => b.score - a.score).slice(0, 8);
+  const existants = await albumsParMbid(lignes.map((l) => l.rg.id));
+  const exIds = [...existants.values()].flatMap((v) => v.exIds);
+  const exemplaires = exIds.length ? await supportsDesExemplaires(exIds) : new Map();
+
+  return {
+    codeBarres,
+    candidats: lignes.map(({ r, rg }) => {
+      const deja = existants.get(rg.id);
+      return {
+        releaseId: r.id,
+        titre: r.title || rg.title || "",
+        artistes: nomArtistes(r["artist-credit"]),
+        annee: anneeDe(r.date) || anneeDe(rg["first-release-date"]),
+        pays: r.country || null,
+        format: formatDisques(r.media),
+        label: ((r["label-info"] || [])[0] || {}).label ? r["label-info"][0].label.name : null,
+        codeBarres: r.barcode || null,
+        type: typeAlbum(rg),
+        pochette: pochetteRg(rg.id),
+        dejaDansLaBase: deja
+          ? { titre: deja.titre, exemplaires: deja.exIds.map((id) => exemplaires.get(id)).filter(Boolean) }
+          : null,
+      };
+    }),
+  };
+}
+
+// ----- /musique-importer -----
+function validerElementCd(e) {
+  if (!e || typeof e !== "object") throw new HttpError(400, "Élément invalide");
+  if (typeof e.releaseId !== "string" || !MBID.test(e.releaseId)) throw new HttpError(400, "ID MusicBrainz invalide");
+  if (!SUPPORTS_MUSIQUE.includes(e.support)) throw new HttpError(400, "Support invalide");
+  const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
+  return { releaseId: e.releaseId, support: e.support, edition: texte(e.edition, 200), emplacement: texte(e.emplacement, 100), doublon: e.doublon === true };
+}
+
+const dureeTexte = (ms) => {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const s = Math.round(ms / 1000);
+  return ` (${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")})`;
+};
+
+function pistesTexte(media) {
+  const plusieurs = (media || []).length > 1;
+  const lignes = [];
+  let total = 0;
+  (media || []).forEach((m, i) => {
+    if (plusieurs) lignes.push(`— Disque ${i + 1}${m.title ? " : " + m.title : ""}`);
+    for (const t of m.tracks || []) {
+      total += t.length || 0;
+      lignes.push(`${t.number || t.position}. ${t.title}${dureeTexte(t.length)}`);
+    }
+  });
+  return { texte: lignes.join("\n").slice(0, 20000), minutes: total ? Math.round(total / 60000) : null };
+}
+
+// Cherche ou crée les artistes (par ID MusicBrainz) ; renvoie leurs identifiants Airtable.
+async function idsArtistes(credit, cache) {
+  const ids = [];
+  for (const c of credit || []) {
+    const a = c.artist;
+    if (!a || !MBID.test(a.id || "")) continue;
+    if (!cache.has(a.id)) {
+      const [rec] = await chercher(TABLE_ARTISTES, `{${FAR.idMb}}=${chaineFormule(a.id)}`);
+      const nom = a.id === ARTISTES_DIVERS ? "Artistes divers" : a.name;
+      cache.set(a.id, rec ? rec.id : (await creer(TABLE_ARTISTES, { [FAR.nom]: nom, [FAR.idMb]: a.id })).id);
+    }
+    ids.push(cache.get(a.id));
+  }
+  return [...new Set(ids)];
+}
+
+async function importerCd(session, corps) {
+  exigerAdmin(session);
+  if (!Array.isArray(corps.elements) || !corps.elements.length) throw new HttpError(400, "Rien à importer");
+  if (corps.elements.length > IMPORT_CD_MAX) throw new HttpError(400, `${IMPORT_CD_MAX} albums maximum par import`);
+  const elements = corps.elements.map(validerElementCd);
+  const jour = new Date().toISOString().slice(0, 10);
+  const cacheArtistes = new Map();
+  const resultats = [];
+
+  for (const e of elements) {
+    try {
+      const r = await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" });
+      if (!r || !r["release-group"]) throw new HttpError(404, "Album introuvable sur MusicBrainz");
+      const rg = r["release-group"];
+      const existants = await albumsParMbid([rg.id]);
+      let album = existants.get(rg.id);
+      if (album && !e.doublon && album.exIds.length) {
+        const ex = await supportsDesExemplaires(album.exIds);
+        if ([...ex.values()].some((x) => x.support === e.support)) {
+          resultats.push({ releaseId: e.releaseId, statut: "doublon", titre: album.titre, message: `Déjà présent en ${e.support}` });
+          continue;
+        }
+      }
+      let albumCree = false;
+      if (!album) {
+        let genres = genresMusique(r.genres);
+        if (!genres.length) {
+          const g = await musicbrainz(`release-group/${rg.id}`, { inc: "genres" });
+          genres = genresMusique(g && g.genres);
+        }
+        const pistes = pistesTexte(r.media);
+        const label = ((r["label-info"] || []).find((l) => l.label) || {}).label;
+        const champs = {
+          [FAL.titre]: rg.title || r.title,
+          [FAL.artistes]: await idsArtistes(r["artist-credit"], cacheArtistes),
+          [FAL.annee]: anneeDe(rg["first-release-date"]) || anneeDe(r.date),
+          [FAL.genres]: genres,
+          [FAL.type]: typeAlbum(rg),
+          [FAL.label]: label ? label.name : undefined,
+          [FAL.pistes]: pistes.texte || undefined,
+          [FAL.duree]: pistes.minutes || undefined,
+          [FAL.idMb]: rg.id,
+          // Pochette de l'édition si elle existe, sinon celle de l'album : Airtable la télécharge lui-même.
+          [FAL.pochette]: [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg.id, 500) }],
+        };
+        for (const k of Object.keys(champs)) if (champs[k] === undefined || champs[k] === null || (Array.isArray(champs[k]) && !champs[k].length)) delete champs[k];
+        const rec = await creer(TABLE_ALBUMS, champs);
+        album = { albumId: rec.id, titre: champs[FAL.titre], exIds: [] };
+        albumCree = true;
+      }
+      const ex = await creer(TABLE_EX_MUSIQUE, {
+        [FEM.nom]: `${album.titre} — ${e.support}`,
+        [FEM.album]: [album.albumId],
+        [FEM.support]: e.support,
+        [FEM.idRelease]: r.id,
+        ...(r.barcode ? { [FEM.codeBarres]: r.barcode } : {}),
+        ...(e.edition ? { [FEM.edition]: e.edition } : {}),
+        ...(e.emplacement ? { [FEM.emplacement]: e.emplacement } : {}),
+        [FEM.notes]: `Ajouté depuis l'app le ${jour}`,
+      });
+      resultats.push({ releaseId: e.releaseId, statut: albumCree ? "album_et_exemplaire" : "exemplaire", titre: album.titre, albumId: album.albumId, exemplaireId: ex.id });
+    } catch (err) {
+      if (!(err instanceof HttpError)) console.error("Import CD", e.releaseId, err.message);
+      resultats.push({ releaseId: e.releaseId, statut: "erreur", message: err instanceof HttpError ? err.message : "Erreur d'import" });
+    }
+  }
+  return { resultats };
+}
+
+// ----- /musique-catalogue -----
+async function catalogueMusique() {
+  const [albums, artistes, exemplaires] = await Promise.all([
+    chercherTout(TABLE_ALBUMS, "", [FAL.titre, FAL.artistes, FAL.annee, FAL.pochette, FAL.genres, FAL.type, FAL.label, FAL.pistes, FAL.duree, FAL.tags, FAL.exemplaires]),
+    chercherTout(TABLE_ARTISTES, "", [FAR.nom]),
+    chercherTout(TABLE_EX_MUSIQUE, "", [FEM.support, FEM.emplacement, FEM.edition, FEM.pretA]),
+  ]);
+  const nomDe = new Map(artistes.map((a) => [a.id, a.fields[FAR.nom] || ""]));
+  const exDe = new Map(exemplaires.map((x) => [x.id, x.fields]));
+  return {
+    albums: albums.map((a) => {
+      const f = a.fields;
+      const p = (f[FAL.pochette] || [])[0];
+      return {
+        id: a.id,
+        titre: f[FAL.titre] || "",
+        artistes: (f[FAL.artistes] || []).map((id) => nomDe.get(id)).filter(Boolean),
+        annee: f[FAL.annee] || null,
+        pochette: p ? (p.thumbnails && p.thumbnails.large && p.thumbnails.large.url) || p.url : null,
+        genres: f[FAL.genres] || [],
+        tags: f[FAL.tags] || [],
+        type: f[FAL.type] || null,
+        label: f[FAL.label] || null,
+        duree: f[FAL.duree] || null,
+        pistes: f[FAL.pistes] || "",
+        ajout: a.createdTime || null,
+        exemplaires: (f[FAL.exemplaires] || [])
+          .map((id) => exDe.get(id))
+          .filter(Boolean)
+          .map((x) => ({ support: x[FEM.support] || null, emplacement: x[FEM.emplacement] || null, edition: x[FEM.edition] || null, pretA: x[FEM.pretA] || null })),
+      };
+    }),
+  };
+}
+
 // Exporté pour les tests uniquement.
-export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis };
+export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };

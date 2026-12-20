@@ -2,7 +2,7 @@
   "id": "./",
   "name": "Ma Vidéothèque",
   "short_name": "Vidéothèque",
-  "description": "La vidéothèque familiale : trouver un film, noter ce qu'on a vu, ajouter des DVD.",
+  "description": "La vidéothèque familiale : trouver un film, noter ce qu'on a vu, ajouter des DVD et des CD.",
   "lang": "fr",
   "start_url": "./",
   "scope": "./",

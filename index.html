@@ -39,8 +39,14 @@
 
   <!-- Application -->
   <div id="ecran-app" hidden>
+    <p id="bonjour"></p>
+    <nav class="onglets" role="tablist" aria-label="Collection">
+      <button type="button" role="tab" id="onglet-films" aria-controls="vue-films" aria-selected="true">🎬 Films</button>
+      <button type="button" role="tab" id="onglet-musique" aria-controls="vue-musique" aria-selected="false">🎵 Musique</button>
+    </nav>
+
+   <div id="vue-films" role="tabpanel" aria-labelledby="onglet-films">
     <section class="panneau">
-      <p id="bonjour"></p>
       <label for="demande">Que veux-tu regarder ?</label>
       <div class="zone-demande">
         <textarea id="demande" maxlength="500" placeholder="Ex. Un film sombre et prenant, pas trop long..."></textarea>
@@ -79,6 +85,46 @@
       <button id="btn-notes-imdb" class="secondaire">⭐ Mettre à jour les notes IMDb</button>
       <div id="msg-notes" class="message" role="status"></div>
     </section>
+   </div>
+
+   <!-- CDthèque -->
+   <div id="vue-musique" role="tabpanel" aria-labelledby="onglet-musique" hidden>
+    <section class="panneau">
+      <h2>🎵 Ma CDthèque</h2>
+      <div class="ligne-recherche">
+        <input id="filtre-musique" maxlength="100" placeholder="Artiste, album, genre, emplacement…" autocomplete="off" enterkeyhint="search" aria-label="Filtrer la CDthèque">
+      </div>
+      <div class="filtres">
+        <select id="genre-musique" aria-label="Genre"><option value="">Tous les genres</option></select>
+        <select id="support-musique" aria-label="Support"><option value="">Tous les supports</option></select>
+        <select id="tri-musique" aria-label="Trier">
+          <option value="artiste">Artiste A → Z</option>
+          <option value="titre">Album A → Z</option>
+          <option value="annee">Plus récents</option>
+          <option value="ajout">Derniers ajoutés</option>
+        </select>
+      </div>
+      <p id="compte-musique" class="sous-titre" role="status"></p>
+      <div id="msg-musique" class="message" role="status"></div>
+      <div id="grille-musique" class="grille-albums"></div>
+    </section>
+
+    <section id="bloc-ajout-cd" class="panneau" hidden>
+      <h2>➕ Ajouter un CD</h2>
+      <p class="sous-titre">Tape le titre (et l'artiste), ou les chiffres du code-barres au dos du boîtier.</p>
+      <label for="cd-titre">Titre ou code-barres</label>
+      <input id="cd-titre" maxlength="120" placeholder="Ex. Les Marquises, ou 042281646721" autocomplete="off" enterkeyhint="search">
+      <label for="cd-artiste">Artiste (facultatif)</label>
+      <input id="cd-artiste" maxlength="120" placeholder="Ex. Jacques Brel" autocomplete="off" enterkeyhint="search">
+      <button id="btn-chercher-cd">🔎 Chercher</button>
+      <label for="cd-support">Support</label>
+      <select id="cd-support"></select>
+      <label for="cd-emplacement">Emplacement (facultatif)</label>
+      <input id="cd-emplacement" maxlength="100" placeholder="Ex. Salon, étagère 3">
+      <div id="msg-cd" class="message" role="status"></div>
+      <div id="cd-candidats"></div>
+    </section>
+   </div>
 
     <details class="panneau">
       <summary>⚙️ Mon compte</summary>
