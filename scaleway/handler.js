@@ -11,10 +11,12 @@
 //   PHOTOS_QUOTA_JOUR   photos analysées par jour (toute la famille), défaut 30
 //   OPENAI_MODELE_VISION  modèle qui lit les photos, défaut gpt-6.1-terra
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
+//   OPENAI_MODELE_RECO    modèle des recommandations, défaut = OPENAI_MODELE_TEXTE
+//   RECO_MOTEUR         « make » pour revenir à l'ancien scénario Make (défaut : la fonction elle-même)
 // Secrets :
 //   SESSION_SECRET      >= 32 caractères aléatoires (signature des jetons)
 //   AIRTABLE_TOKEN      jeton personnel Airtable limité à la base
-//   MAKE_RECOMMANDATION_URL
+//   MAKE_RECOMMANDATION_URL  (seulement si RECO_MOTEUR=make ou sans OPENAI_API_KEY)
 //   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
 //   TMDB_TOKEN          jeton de lecture TMDb (v4 « API Read Access Token »)
 
@@ -88,12 +90,11 @@ async function handle(event) {
     if (route === "session" && methode === "GET") return json(200, { membre: profilPublic(session.acces) });
     if (route === "deconnexion" && methode === "POST") return json(200, await deconnexion(session, lireCorps(event)));
     if (route === "recommandation" && methode === "POST") {
-      const texte = await recommander(session, lireCorps(event));
-      return {
-        statusCode: 200,
-        headers: { ...cors, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
-        body: texte,
-      };
+      const reco = await recommander(session, lireCorps(event));
+      // Ancien moteur Make : texte brut, renvoyé tel quel.
+      if (reco.texte !== undefined)
+        return { statusCode: 200, headers: { ...cors, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }, body: reco.texte };
+      return json(200, reco);
     }
     if (route === "analyser-photo" && methode === "POST")
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
@@ -361,8 +362,6 @@ async function recommander(session, corps) {
   const demande = typeof corps.demande === "string" ? corps.demande.trim() : "";
   if (demande.length < 3 || demande.length > DEMANDE_MAX)
     throw new HttpError(400, `La demande doit faire entre 3 et ${DEMANDE_MAX} caractères`);
-  if (!env("MAKE_RECOMMANDATION_URL")) throw new HttpError(503, "Recommandations non configurées");
-
   const jour = new Date().toISOString().slice(0, 10);
   const id = session.acces.fields[F.identifiant];
   const quotaMembre = Number(env("RECO_QUOTA_JOUR", 20));
@@ -379,6 +378,13 @@ async function recommander(session, corps) {
     incrementerCompteur(`reco:total:${jour}`, cTotal),
   ]);
 
+  // Moteur par défaut : la fonction elle-même (catalogue complet + OpenAI). Make reste en secours (RECO_MOTEUR=make).
+  if (env("RECO_MOTEUR") === "make" || !env("OPENAI_API_KEY")) return recommanderViaMake(session, demande);
+  return recommanderInterne(session, demande);
+}
+
+async function recommanderViaMake(session, demande) {
+  if (!env("MAKE_RECOMMANDATION_URL")) throw new HttpError(503, "Recommandations non configurées");
   // Le scénario Make existant attend `membre` = prénom (champ principal de MEMBRES).
   // Il vient de la session, jamais du navigateur.
   const url = new URL(env("MAKE_RECOMMANDATION_URL"));
@@ -389,7 +395,174 @@ async function recommander(session, corps) {
     console.error("Make recommandation", r.status);
     throw new HttpError(502, "La vidéothèque n'a pas répondu");
   }
-  return r.text();
+  return { texte: await r.text() };
+}
+
+// ----- Recommandation interne -----
+// 1) tout le catalogue (pas de limite à 10), genres en clair ; 2) les avis du membre de la session
+// (absence d'avis = non vu) ; 3) filtre par genre si la demande en nomme un ; 4) OpenAI choisit
+// parmi des identifiants connus ; 5) on complète avec affiche, acteurs, réalisateurs depuis Airtable.
+const TABLE_GENRES = "GENRES";
+const TABLE_PERSONNES = "PERSONNES";
+const TABLE_AVIS = "AVIS";
+const FA = {
+  membre: "Membre", film: "Film", vu: "Vu", note: "Note personnelle /10", date: "Date de dernier visionnage",
+  priorite: "À voir en priorité", revoir: "À revoir", commentaire: "Commentaire",
+};
+const RECO_FILMS_MAX = 3;
+const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.resumeIa, FF.type, FF.realisateurs, FF.acteurs];
+
+const sansAccents = (s) => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+const tronquer = (s, n) => (s && s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s || "");
+
+// Genres nommés dans la demande : { inclus: Set, exclus: Set } (« pas d'horreur », « sans drame »).
+function genresDemandes(demande, nomsGenres) {
+  const mots = sansAccents(demande).replace(/[^a-z0-9-]+/g, " ").split(" ").filter(Boolean);
+  const inclus = new Set(), exclus = new Set();
+  const SYNONYMES = { sf: "science-fiction", "science": "science-fiction", polar: "crime", policier: "crime", "romantique": "romance", "drole": "comedie", "flippant": "horreur", "epouvante": "horreur", "dessin": "animation", "historique": "histoire" };
+  const parNorm = new Map(nomsGenres.map((g) => [sansAccents(g), g]));
+  mots.forEach((mot, i) => {
+    const m = SYNONYMES[mot] || mot;
+    for (const [norm, g] of parNorm) {
+      // « comédies », « thrillers », « actions » : on tolère un pluriel
+      if (m === norm || m === norm + "s" || m === norm + "x") {
+        const avant = mots.slice(Math.max(0, i - 2), i);
+        (avant.some((a) => ["pas", "sans", "aucun", "aucune", "evite", "eviter", "plus"].includes(a)) ? exclus : inclus).add(g);
+      }
+    }
+  });
+  return { inclus, exclus };
+}
+
+async function chercherParIds(table, ids, champs) {
+  const res = [];
+  for (let i = 0; i < ids.length; i += 40)
+    res.push(...(await chercherTout(table, ouFormule(ids.slice(i, i + 40).map((id) => `RECORD_ID()=${chaineFormule(id)}`)), champs)));
+  return res;
+}
+
+function ligneAvis(a) {
+  if (!a) return "non vu";
+  const f = a.fields, p = [];
+  p.push(f[FA.vu] ? "vu" : "pas encore vu");
+  if (f[FA.note] != null) p.push(`note ${f[FA.note]}/10`);
+  if (f[FA.date]) p.push(`dernier visionnage ${f[FA.date]}`);
+  if (f[FA.revoir]) p.push("veut le revoir");
+  if (f[FA.priorite]) p.push("à voir en priorité");
+  if (f[FA.commentaire]) p.push(`commentaire : ${tronquer(f[FA.commentaire], 160)}`);
+  return p.join(", ");
+}
+
+const SCHEMA_RECO = {
+  type: "object",
+  additionalProperties: false,
+  required: ["intro", "choix"],
+  properties: {
+    intro: { type: "string" },
+    choix: {
+      type: "array",
+      maxItems: RECO_FILMS_MAX,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "raison"],
+        properties: { id: { type: "string" }, raison: { type: "string" } },
+      },
+    },
+  },
+};
+
+async function recommanderInterne(session, demande) {
+  const prenom = texteChamp(session.acces.fields[F.prenom]);
+  const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
+  const [films, genres, avis] = await Promise.all([
+    chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue()),
+    chercherTout(TABLE_GENRES, "", ["Genre"]),
+    membreId ? chercherTout(TABLE_AVIS, "", Object.values(FA)) : Promise.resolve([]),
+  ]);
+  const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
+  const genresDe = (f) => (f.fields[FF.genres] || []).map((id) => nomGenre.get(id)).filter(Boolean);
+  const avisParFilm = new Map();
+  for (const a of avis) if ((a.fields[FA.membre] || []).includes(membreId)) for (const fid of a.fields[FA.film] || []) avisParFilm.set(fid, a);
+
+  // Filtre par genre : uniquement s'il laisse au moins un film.
+  const { inclus, exclus } = genresDemandes(demande, [...nomGenre.values()]);
+  let candidats = films.filter((f) => !genresDe(f).some((g) => exclus.has(g)));
+  if (inclus.size) {
+    const filtres = candidats.filter((f) => genresDe(f).some((g) => inclus.has(g)));
+    if (filtres.length) candidats = filtres;
+  }
+  if (!candidats.length) return { intro: "Je n'ai trouvé aucun film qui corresponde dans la vidéothèque.", films: [] };
+
+  const catalogue = candidats
+    .map((f) => {
+      const x = f.fields;
+      return [
+        f.id,
+        `${x[FF.titre]}${x[FF.annee] ? ` (${x[FF.annee]})` : ""}${x[FF.type] === TYPE_SERIE ? " [série]" : ""}`,
+        x[FF.duree] ? `${x[FF.duree]} min` : "durée ?",
+        `genres : ${genresDe(f).join(", ") || "?"}`,
+        `ambiance : ${(x[FF.tags] || []).join(", ") || "?"}`,
+        x[FF.noteTmdb] != null ? `TMDb ${x[FF.noteTmdb]}/10` : "",
+        tronquer(x[FF.resumeIa], 220),
+        `${prenom} : ${ligneAvis(avisParFilm.get(f.id))}`,
+      ].filter(Boolean).join(" | ");
+    })
+    .join("\n");
+
+  const consigne = `Tu es l'assistant de recommandation de notre vidéothèque familiale. Tu parles à ${prenom} et tu le tutoies.
+
+DEMANDE : ${demande}
+${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des films de ce genre.\n` : ""}${exclus.size ? `Genres à éviter : ${[...exclus].join(", ")}.\n` : ""}
+Règles :
+- Choisis au maximum ${RECO_FILMS_MAX} films UNIQUEMENT dans la liste ci-dessous, du plus pertinent au moins pertinent, en renvoyant leur identifiant (rec…) exact.
+- Respecte d'abord la demande : genre, ambiance, durée, intensité. Un film qui ne correspond pas au genre demandé est un mauvais choix : mieux vaut en proposer moins.
+- Par défaut, privilégie les films que ${prenom} n'a pas vus (« non vu » = aucun avis enregistré). Un film déjà vu reste possible s'il veut le revoir ou si la demande le justifie.
+- Sers-toi des notes et commentaires pour comprendre ses goûts, sans citer les noms de champs.
+- raison : une seule phrase naturelle, en français, sans Markdown ni emoji, qui dit pourquoi ce film colle à la demande. Ne répète pas le titre, l'année ni la durée (ils sont affichés à côté). Ne recopie pas simplement les tags.
+- intro : une phrase courte, ou "" si rien à ajouter. Si aucun film ne convient vraiment, laisse choix vide et explique-le dans intro.
+- N'invente aucune information.
+
+FILMS DISPONIBLES (identifiant | titre | durée | genres | ambiance | note | résumé | avis de ${prenom}) :
+${catalogue}`;
+
+  const { resultat } = await openaiJson(env("OPENAI_MODELE_RECO", env("OPENAI_MODELE_TEXTE", "gpt-6-luna")), [{ type: "input_text", text: consigne }], "recommandation", SCHEMA_RECO, 800);
+
+  const parId = new Map(candidats.map((f) => [f.id, f]));
+  const choix = [];
+  for (const c of resultat.choix || []) if (parId.has(c.id) && !choix.some((x) => x.id === c.id) && choix.length < RECO_FILMS_MAX) choix.push(c);
+
+  // Compléments pour les cartes : affiche, acteurs, réalisateurs.
+  const details = choix.length ? await chercherParIds(TABLE_FILMS, choix.map((c) => c.id), [FF.affiche]) : [];
+  const afficheDe = new Map(details.map((d) => {
+    const a = (d.fields[FF.affiche] || [])[0];
+    return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
+  }));
+  const acteursDe = (f) => (f.fields[FF.acteurs] || []).slice(0, 4);
+  const realDe = (f) => (f.fields[FF.realisateurs] || []).slice(0, 2);
+  const idsPersonnes = [...new Set(choix.flatMap((c) => [...acteursDe(parId.get(c.id)), ...realDe(parId.get(c.id))]))];
+  const personnes = idsPersonnes.length ? await chercherParIds(TABLE_PERSONNES, idsPersonnes, ["Nom"]) : [];
+  const nomPersonne = new Map(personnes.map((p) => [p.id, texteChamp(p.fields.Nom)]));
+  const noms = (ids) => ids.map((id) => nomPersonne.get(id)).filter(Boolean);
+
+  return {
+    intro: typeof resultat.intro === "string" ? resultat.intro : "",
+    films: choix.map((c) => {
+      const f = parId.get(c.id), x = f.fields, a = avisParFilm.get(f.id);
+      return {
+        titre: x[FF.titre] || "",
+        annee: x[FF.annee] || null,
+        duree: x[FF.duree] || null,
+        serie: x[FF.type] === TYPE_SERIE,
+        genres: genresDe(f),
+        acteurs: noms(acteursDe(f)),
+        realisateurs: noms(realDe(f)),
+        affiche: afficheDe.get(f.id) || null,
+        vu: !!(a && a.fields[FA.vu]),
+        raison: c.raison,
+      };
+    }),
+  };
 }
 
 // =====================================================================
@@ -437,7 +610,7 @@ function exigerAdmin(session) {
 
 // ----- OpenAI (API Responses, sortie JSON contrainte par un schéma) -----
 async function openaiJson(modele, contenu, nomSchema, schema, maxSortie) {
-  if (!env("OPENAI_API_KEY")) throw new HttpError(503, "Import photo non configuré (OpenAI)");
+  if (!env("OPENAI_API_KEY")) throw new HttpError(503, "OpenAI non configuré");
   const r = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
     headers: { Authorization: `Bearer ${env("OPENAI_API_KEY")}`, "Content-Type": "application/json" },
@@ -649,7 +822,8 @@ async function chercherTout(table, formule, champs) {
   const recs = [];
   let offset;
   do {
-    const q = new URLSearchParams({ filterByFormula: formule, pageSize: "100" });
+    const q = new URLSearchParams({ pageSize: "100" });
+    if (formule) q.set("filterByFormula", formule);
     for (const c of champs || []) q.append("fields[]", c);
     if (offset) q.set("offset", offset);
     const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
@@ -915,4 +1089,4 @@ async function importer(session, corps) {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
+export const _interne = { genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer };
