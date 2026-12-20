@@ -56,7 +56,15 @@ Depuis le 20 déc., la musique vit dans une **base séparée « Ma CDthèque »*
 
 Le serveur relit MusicBrainz lui-même à l'import : il ne fait pas confiance aux données du navigateur. Il respecte la limite de MusicBrainz (1 requête par seconde) et envoie un User-Agent identifiable, comme MusicBrainz l'exige.
 
-MusicBrainz compte cette limite **par adresse IP**, et les fonctions Scaleway partagent leurs adresses de sortie. C'est sans doute pour cela que des « MusicBrainz est occupé » sont arrivés au premier essai de photo (7 disques), sans que la limite ait été dépassée. Le serveur relance donc automatiquement après 2 s, 4 s puis 8 s. Pour une photo, il s'arrête au bout d'environ 60 s (`CD_PHOTO_BUDGET_MS`), et les disques restants ont un bouton « Réessayer ». L'import est limité à 10 albums par appel.
+MusicBrainz compte cette limite **par adresse IP**. Or les fonctions Scaleway partagent leurs adresses de sortie, ce qui provoquait des « MusicBrainz est occupé » presque à chaque fois.
+
+**Depuis le 20 déc.**, c'est le navigateur qui interroge MusicBrainz, depuis l'adresse IP de la maison, à 1 requête par seconde :
+- la recherche, les codes-barres et les fiches complètes à l'import passent tous par le navigateur ;
+- la fonction Scaleway ne fait plus que trier les résultats, repérer les doublons (route `POST /musique-candidats`) et écrire dans Airtable ;
+- elle ne garde des fiches envoyées que les champs utiles, raccourcis et vérifiés. Ces routes sont réservées aux admins ;
+- si MusicBrainz ne répond pas au navigateur, l'app repasse automatiquement par l'ancienne recherche côté serveur.
+
+Pour la photo, `rechercher:false` demande au serveur de seulement lire la photo, puis le navigateur cherche chaque disque.
 
 ## Coûts
 

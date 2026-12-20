@@ -7,7 +7,7 @@
 // - Changer VERSION à chaque modification de ce fichier efface les anciennes copies.
 "use strict";
 
-const VERSION = "v3";
+const VERSION = "v4";
 const CACHE = "videotheque-" + VERSION;
 const FICHIERS = ["./", "index.html", "style.css", "theme.js", "app.js", "manifest.webmanifest", "icones/icone-192.png"];
 const DELAI_RESEAU_MS = 4000;

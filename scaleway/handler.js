@@ -108,9 +108,10 @@ async function handle(event) {
     // CDthèque
     if (route === "musique-catalogue" && methode === "GET") return json(200, await catalogueMusique());
     if (route === "musique-chercher" && methode === "POST") return json(200, await chercherCd(session, lireCorps(event)));
+    if (route === "musique-candidats" && methode === "POST") return json(200, await candidatsDepuisNavigateur(session, lireCorps(event, MB_CORPS_MAX)));
     if (route === "musique-analyser-photo" && methode === "POST")
       return json(200, await analyserPhotoCd(session, lireCorps(event, PHOTO_CORPS_MAX)));
-    if (route === "musique-importer" && methode === "POST") return json(200, await importerCd(session, lireCorps(event, 16384)));
+    if (route === "musique-importer" && methode === "POST") return json(200, await importerCd(session, lireCorps(event, MB_CORPS_MAX)));
 
     return json(404, { erreur: "Route inconnue" });
   } catch (e) {
@@ -1471,10 +1472,16 @@ async function mettreAJourNotes(session) {
 // GET  /musique-catalogue                    → tout le catalogue (tout membre connecté)
 // POST /musique-chercher { q, artiste? }      → candidats MusicBrainz (admin) ; q = titre ou code-barres
 // POST /musique-analyser-photo { image }      → disques lus par OpenAI (admin, quota photos partagé) + candidats MusicBrainz
-// POST /musique-importer { elements: [{ releaseId, support, emplacement?, edition?, doublon? }] } (admin)
-//      → relit MusicBrainz côté serveur, crée ARTISTES / ALBUM si besoin (dédoublonnage par ID MusicBrainz
+// POST /musique-candidats { groupes: [[release MusicBrainz…]] } → mêmes candidats, à partir de recherches
+//      faites par le navigateur (admin). N'appelle pas MusicBrainz.
+// POST /musique-importer { elements: [{ releaseId, support, emplacement?, edition?, doublon?, release?, genresRg? }] } (admin)
+//      → utilise la fiche MusicBrainz lue par le navigateur (release), sinon la relit côté serveur, crée ARTISTES / ALBUM si besoin (dédoublonnage par ID MusicBrainz
 //        du « release group »), puis l'EXEMPLAIRE. Seule la lecture de photo utilise OpenAI (payant).
 // MusicBrainz : gratuit, sans clé, 1 requête par seconde et User-Agent identifiable obligatoires.
+// Il compte cette limite par adresse IP, et les adresses de sortie de Scaleway sont partagées : depuis le
+// 20 déc., c'est donc le navigateur (adresse IP de la maison) qui interroge MusicBrainz en priorité.
+// Le serveur garde ses propres appels en secours. Seul un admin peut envoyer ces fiches, et le serveur
+// ne garde que les champs utiles, raccourcis et vérifiés (identifiants, code-barres, genres, adresses de pochette).
 
 const TABLE_ALBUMS = "ALBUMS";
 // La CDthèque a sa propre base Airtable (offre gratuite : 1 000 enregistrements par base).
@@ -1617,8 +1624,11 @@ async function lignesMusicbrainz({ codeBarres, q, artiste }, limite = 8, options
   if (artiste) parties.push(`artist:(${lucene(artiste)})`);
   if (!parties.length) return [];
   const data = await musicbrainz("release", { query: parties.join(" AND "), limit: "25" }, options);
+  return lignesDepuisReleases((data && data.releases) || [], limite);
+}
+
+function lignesDepuisReleases(releases, limite = 8) {
   const parRg = new Map();
-  const releases = (data && data.releases) || [];
   // Les éditions vidéo (concert en DVD…) ne sont gardées que s'il n'y a rien d'autre.
   const audio = releases.filter((r) => !estVideo(r));
   for (const r of audio.length ? audio : releases) {
@@ -1675,6 +1685,59 @@ async function chercherCd(session, corps) {
   const lignes = await lignesMusicbrainz({ codeBarres, q, artiste });
   const [candidats] = await candidatsCd([lignes]);
   return { codeBarres, candidats };
+}
+
+// ----- /musique-candidats : résultats de recherche lus par le navigateur -----
+const MB_CORPS_MAX = 400_000;
+const texteMb = (v, max = 300) => (typeof v === "string" ? v.slice(0, max) : undefined);
+const tableauMb = (v, max) => (Array.isArray(v) ? v.slice(0, max) : []);
+function creditsMb(v) {
+  return tableauMb(v, 20)
+    .filter((c) => c && typeof c === "object")
+    .map((c) => ({
+      name: texteMb(c.name, 200),
+      joinphrase: texteMb(c.joinphrase, 20),
+      artist: c.artist && typeof c.artist === "object" ? { id: MBID.test(c.artist.id || "") ? c.artist.id : undefined, name: texteMb(c.artist.name, 200) } : undefined,
+    }));
+}
+function groupeMb(rg) {
+  if (!rg || typeof rg !== "object" || !MBID.test(rg.id || "")) return undefined;
+  return {
+    id: rg.id,
+    title: texteMb(rg.title),
+    "first-release-date": texteMb(rg["first-release-date"], 10),
+    "primary-type": texteMb(rg["primary-type"], 30),
+    "secondary-types": tableauMb(rg["secondary-types"], 5).filter((t) => typeof t === "string").map((t) => t.slice(0, 30)),
+  };
+}
+// Ne garde d'une fiche « release » envoyée par le navigateur que ce que le serveur utilise.
+function releaseMb(r, { pistes = false } = {}) {
+  if (!r || typeof r !== "object" || !MBID.test(r.id || "")) return null;
+  return {
+    id: r.id,
+    title: texteMb(r.title),
+    date: texteMb(r.date, 10),
+    country: texteMb(r.country, 4),
+    score: Number.isFinite(r.score) ? r.score : 0,
+    barcode: codeBarresDe(r.barcode),
+    "artist-credit": creditsMb(r["artist-credit"]),
+    "release-group": groupeMb(r["release-group"]),
+    "label-info": tableauMb(r["label-info"], 3).map((l) => ({ label: l && l.label && typeof l.label === "object" ? { name: texteMb(l.label.name, 200) } : undefined })),
+    genres: tableauMb(r.genres, 20).map((g) => ({ name: texteMb(g && g.name, 60) })),
+    "cover-art-archive": { front: !!(r["cover-art-archive"] && r["cover-art-archive"].front === true) },
+    media: tableauMb(r.media, 12).map((m) => ({
+      format: texteMb(m && m.format, 30),
+      title: texteMb(m && m.title, 200),
+      tracks: pistes ? tableauMb(m && m.tracks, 150).map((t) => ({ number: texteMb(String((t && (t.number || t.position)) || ""), 10), title: texteMb(t && t.title, 200) || "", length: Number.isFinite(t && t.length) ? t.length : undefined })) : [],
+    })),
+  };
+}
+
+async function candidatsDepuisNavigateur(session, corps) {
+  exigerAdmin(session);
+  if (!Array.isArray(corps.groupes) || !corps.groupes.length || corps.groupes.length > 20) throw new HttpError(400, "Groupes invalides");
+  const groupes = corps.groupes.map((g) => lignesDepuisReleases(tableauMb(g, 25).map((r) => releaseMb(r)).filter(Boolean), Number(corps.limite) === 3 ? 3 : 8));
+  return { groupes: await candidatsCd(groupes) };
 }
 
 // ----- /musique-analyser-photo : pochette, dos du boîtier ou tranches, lus par OpenAI -----
@@ -1751,9 +1814,15 @@ async function analyserPhotoCd(session, corps) {
 
   // Séquentiel : MusicBrainz n'accepte qu'une requête par seconde. Au-delà de l'échéance, les disques
   // restants sont renvoyés « à réessayer » : l'écran propose alors un bouton Réessayer (route musique-chercher).
+  // rechercher:false : le navigateur cherche lui-même sur MusicBrainz (voir /musique-candidats).
+  const rechercher = corps.rechercher !== false;
   const echeance = Date.now() + Number(env("CD_PHOTO_BUDGET_MS", 60000));
   const groupes = [];
   for (const d of disques) {
+    if (!rechercher) {
+      groupes.push([]);
+      continue;
+    }
     let lignes = [];
     try {
       const opt = { echeance };
@@ -1769,7 +1838,7 @@ async function analyserPhotoCd(session, corps) {
     }
     groupes.push(lignes);
   }
-  const candidats = await candidatsCd(groupes);
+  const candidats = rechercher ? await candidatsCd(groupes) : groupes;
   return {
     disques: disques.map((d, i) => ({ lu: { titre: d.titre, artiste: d.artiste, codeBarres: d.codeBarres }, support: d.support, confiance: d.confiance, erreur: d.erreur || null, candidats: candidats[i] })),
     jetons: usage ? { entree: usage.input_tokens || 0, sortie: usage.output_tokens || 0 } : null,
@@ -1782,7 +1851,10 @@ function validerElementCd(e) {
   if (typeof e.releaseId !== "string" || !MBID.test(e.releaseId)) throw new HttpError(400, "ID MusicBrainz invalide");
   if (!SUPPORTS_MUSIQUE.includes(e.support)) throw new HttpError(400, "Support invalide");
   const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
-  return { releaseId: e.releaseId, support: e.support, edition: texte(e.edition, 200), emplacement: texte(e.emplacement, 100), doublon: e.doublon === true };
+  const release = e.release === undefined || e.release === null ? null : releaseMb(e.release, { pistes: true });
+  if (e.release && (!release || release.id !== e.releaseId)) throw new HttpError(400, "Fiche MusicBrainz invalide");
+  const genresRg = Array.isArray(e.genresRg) ? e.genresRg.slice(0, 20).map((g) => ({ name: texteMb(g && g.name, 60) })) : null;
+  return { releaseId: e.releaseId, support: e.support, edition: texte(e.edition, 200), emplacement: texte(e.emplacement, 100), doublon: e.doublon === true, release, genresRg };
 }
 
 const dureeTexte = (ms) => {
@@ -1841,7 +1913,7 @@ async function importerCd(session, corps) {
   const infos = [];
   for (const [k, e] of elements.entries()) {
     try {
-      const r = await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" });
+      const r = e.release || (await musicbrainz(`release/${e.releaseId}`, { inc: "artist-credits labels recordings release-groups genres" }));
       if (!r || !r["release-group"] || !MBID.test(r["release-group"].id || "")) throw new HttpError(404, "Album introuvable sur MusicBrainz");
       infos[k] = r;
     } catch (err) {
@@ -1877,7 +1949,9 @@ async function importerCd(session, corps) {
     const nouveaux = [];
     for (const [rg, r] of aCreer) {
       let genres = genresMusique(r.genres);
-      if (!genres.length) {
+      const e = elements[exemplaires.find((x) => x.rg === rg).k];
+      if (!genres.length && e.release) genres = genresMusique(e.genresRg); // lu par le navigateur, pas de relance serveur
+      else if (!genres.length) {
         try {
           const g = await musicbrainz(`release-group/${rg}`, { inc: "genres" });
           genres = genresMusique(g && g.genres);
