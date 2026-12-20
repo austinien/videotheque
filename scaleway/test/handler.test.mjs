@@ -79,7 +79,23 @@ globalThis.fetch = async (input, opts = {}) => {
 };
 
 let TOM, JULIEN, ANNE;
+
+// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
+const fetchUnitaire = globalThis.fetch;
+globalThis.fetch = async (input, opts = {}) => {
+  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
+  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
+  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
+  const records = [];
+  for (const r of corps.records) {
+    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
+    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
+  }
+  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
+};
+
 beforeEach(async () => {
+  _interne.viderCache();
   appelsMake = [];
   TOM = nouvelId(); JULIEN = nouvelId(); ANNE = nouvelId();
   tables = {
@@ -158,7 +174,17 @@ test("routes protégées : sans jeton, jeton falsifié, expiré, révoqué, comp
   assert.equal(lire(await appel("GET", "session", { jeton })).erreur, "Session révoquée");
   const j2 = await connecter();
   tables.ACCES[TOM].Actif = false;
+  // la fiche ACCES reste 60 s en cache : la désactivation prend effet à son expiration
+  assert.equal((await appel("GET", "session", { jeton: j2 })).statusCode, 200);
+  _interne.viderCache();
   assert.equal(lire(await appel("GET", "session", { jeton: j2 })).erreur, "Compte désactivé");
+});
+
+test("session : une seule lecture d'ACCES pour plusieurs appels rapprochés", async () => {
+  const jeton = await connecter();
+  const avant = _interne.appelsAirtable();
+  for (let i = 0; i < 3; i++) assert.equal((await appel("GET", "session", { jeton })).statusCode, 200);
+  assert.equal(_interne.appelsAirtable() - avant, 1);
 });
 
 test("recommandation : le membre vient de la session, pas du paramètre", async () => {

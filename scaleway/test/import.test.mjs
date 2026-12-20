@@ -113,7 +113,23 @@ globalThis.fetch = async (input, opts = {}) => {
 };
 
 let TOM, JULIEN, ALIEN, EX_ALIEN;
+
+// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
+const fetchUnitaire = globalThis.fetch;
+globalThis.fetch = async (input, opts = {}) => {
+  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
+  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
+  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
+  const records = [];
+  for (const r of corps.records) {
+    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
+    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
+  }
+  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
+};
+
 beforeEach(async () => {
+  _interne.viderCache();
   appelsOpenAI = [];
   TOM = nouvelId(); JULIEN = nouvelId(); ALIEN = nouvelId(); EX_ALIEN = nouvelId();
   tables = {
@@ -216,8 +232,8 @@ test("import : nouveau film complet + exemplaire, tags filtrés sur la liste aut
   assert.equal(film["Note TMDb /10"], 7.9);
   assert.equal(film["ID TMDb"], 949);
   assert.deepEqual(film.Affiche, [{ url: "https://image.tmdb.org/t/p/w500/heat.jpg" }]);
-  assert.deepEqual(film["Réalisateurs"], ["Michael Mann"]);
-  assert.equal(film["Acteurs principaux"].length, 5);
+  assert.equal(film["Réalisateurs"], "Michael Mann");
+  assert.equal(film["Acteurs principaux"], "Al Pacino, Robert De Niro, Val Kilmer, Jon Voight, Tom Sizemore");
   assert.deepEqual(film["Tags / ambiance"], ["Tendu", "Intense"]);
   assert.equal(film["Résumé IA"], "Un duel entre un flic et un braqueur.");
   assert.equal(film["À enrichir"], false);
@@ -285,7 +301,7 @@ test("séries : import avec le Type Série, créateurs, et pas de confusion avec
   assert.equal(serie.Titre, "Il était une fois... les Amériques");
   assert.equal(serie["Année"], 1991);
   assert.equal(serie["Durée"], 26);
-  assert.deepEqual(serie["Réalisateurs"], ["Albert Barillé"]);
+  assert.equal(serie["Réalisateurs"], "Albert Barillé");
   assert.equal(tables.EXEMPLAIRES[res.exemplaireId]["Édition"], "Intégrale 6 DVD");
   assert.match(appelsOpenAI.at(-1).input[0].content[0].text, /^Analyse la série suivante/);
   // un 2e import de la série est un doublon, mais le film d'ID identique reste distinct
