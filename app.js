@@ -53,7 +53,8 @@ function deconnecterLocalement(texte) {
   membreConnecte = null;
   catalogueMusique = null;
   $("grille-musique").replaceChildren();
-  $("cd-candidats").replaceChildren();
+  lignesCd = [];
+  dessinerLignesCd();
   $("resultat").textContent = "";
   $("resultat").className = "";
   afficherConnexion();
@@ -718,7 +719,8 @@ async function chercherCd() {
   const bouton = $("btn-chercher-cd");
   bouton.disabled = true;
   message("msg-cd", "Je cherche sur MusicBrainz…", true);
-  $("cd-candidats").replaceChildren();
+  lignesCd = [];
+  dessinerLignesCd();
   try {
     const r = await api("/musique-chercher", { methode: "POST", corps: { q, artiste } });
     if (!r.candidats.length) return message("msg-cd", r.codeBarres ? "Ce code-barres n'est pas connu de MusicBrainz. Essaie avec le titre et l'artiste." : "Rien trouvé. Vérifie l'orthographe ou essaie sans l'artiste.");
@@ -792,43 +794,156 @@ async function codesBarresLocaux(fichier) {
   }
 }
 
-function groupeCd(titre, candidats, note) {
-  return el("div", { class: "groupe-cd" },
-    el("div", { class: "lu groupe-titre", textContent: titre }),
-    note ? el("span", { class: "badge alerte", textContent: note }) : null,
-    ...(candidats.length ? candidats.map(carteCandidatCd) : [el("div", { class: "lu", textContent: "Aucun album trouvé sur MusicBrainz : essaie en tapant le titre." })]));
+// Résultats d'une photo : une ligne par disque lu, avec l'album choisi (coché) parmi les candidats.
+// « Ajouter la sélection » envoie tout d'un coup (par paquets de 5 : MusicBrainz est relu à 1 requête par seconde).
+let lignesCd = [];
+let numeroLigneCd = 0;
+
+function nouvelleLigneCd(lu, candidats, extra = {}) {
+  const ligne = { n: ++numeroLigneCd, lu, candidats, support: extra.support || null, note: extra.note || null, erreur: extra.erreur || null, choix: null, resultat: null };
+  choisirParDefaut(ligne);
+  return ligne;
 }
+
+function supportLigne(ligne) {
+  return ligne.support || $("cd-support").value;
+}
+
+// Premier candidat coché, sauf s'il est déjà dans la CDthèque avec le même support.
+function choisirParDefaut(ligne) {
+  const c = ligne.candidats[0];
+  const deja = c && c.dejaDansLaBase && c.dejaDansLaBase.exemplaires.some((x) => x.support === supportLigne(ligne));
+  ligne.choix = c && !deja ? c.releaseId : null;
+}
+
+function libelleLu(lu) {
+  return [lu.artiste, lu.titre].filter(Boolean).join(" — ") || (lu.codeBarres ? "Code-barres " + lu.codeBarres : "?");
+}
+
+async function reessayerLigne(ligne, bouton) {
+  bouton.disabled = true;
+  bouton.textContent = "Je cherche…";
+  try {
+    const corps = ligne.lu.codeBarres && !ligne.lu.titre ? { q: ligne.lu.codeBarres } : { q: ligne.lu.titre || "", artiste: ligne.lu.artiste && !/^various artists$/i.test(ligne.lu.artiste) ? ligne.lu.artiste : "" };
+    let r = await api("/musique-chercher", { methode: "POST", corps });
+    if (!r.candidats.length && corps.artiste && corps.q) r = await api("/musique-chercher", { methode: "POST", corps: { q: corps.q } });
+    ligne.candidats = r.candidats;
+    ligne.erreur = r.candidats.length ? null : "Toujours rien sur MusicBrainz : tape le titre plus haut.";
+    choisirParDefaut(ligne);
+  } catch (e) {
+    ligne.erreur = e.message;
+  }
+  dessinerLignesCd();
+}
+
+function carteChoixCd(ligne, c) {
+  const img = el("img", { alt: "", src: c.pochette, loading: "lazy" });
+  img.addEventListener("error", () => img.replaceWith(el("div", { class: "sans-affiche", textContent: "🎵" })), { once: true });
+  const infos = [c.annee, c.format, c.pays, c.label].filter(Boolean).join(" · ");
+  const deja = c.dejaDansLaBase;
+  const lieux = deja ? deja.exemplaires.map((x) => [x.support, x.emplacement].filter(Boolean).join(", ")).join(" ; ") : "";
+  const id = "cd-" + ligne.n + "-" + c.releaseId;
+  const coche = el("input", { type: "checkbox", id, checked: ligne.choix === c.releaseId, disabled: !!(ligne.resultat && ligne.resultat.ok) });
+  coche.addEventListener("change", () => { ligne.choix = coche.checked ? c.releaseId : null; dessinerLignesCd(); });
+  const choisi = ligne.choix === c.releaseId;
+  return el("div", { class: "carte" + (choisi ? " choisie" : " ignore") }, img,
+    el("div", { class: "corps" },
+      el("div", { class: "reco-titre", textContent: c.titre }),
+      el("div", { class: "lu", textContent: c.artistes }),
+      infos ? el("div", { class: "lu", textContent: infos }) : null,
+      el("div", {},
+        c.type !== "Album" ? el("span", { class: "badge", textContent: c.type }) : null,
+        deja ? el("span", { class: "badge alerte", textContent: "Déjà dans la CDthèque" + (lieux ? " (" + lieux + ")" : "") }) : el("span", { class: "badge ok", textContent: "Nouvel album" })),
+      el("div", { class: "ligne" }, el("span", {}, coche, " ", el("label", { htmlFor: id, textContent: "À ajouter" })))));
+}
+
+function dessinerLignesCd() {
+  const groupes = lignesCd.map((ligne) => {
+    const enfants = [el("div", { class: "lu groupe-titre", textContent: "Lu : « " + libelleLu(ligne.lu) + " »" })];
+    if (ligne.note) enfants.push(el("span", { class: "badge alerte", textContent: ligne.note }));
+    if (ligne.resultat) enfants.push(el("span", { class: "badge " + (ligne.resultat.ok ? "ok" : "alerte"), textContent: ligne.resultat.texte }));
+    if (ligne.candidats.length) {
+      const support = el("select", { "aria-label": "Support" }, ...SUPPORTS_MUSIQUE.map((s) => el("option", { value: s, textContent: s })));
+      support.value = supportLigne(ligne);
+      support.addEventListener("change", () => { ligne.support = support.value; });
+      enfants.push(support, ...ligne.candidats.map((c) => carteChoixCd(ligne, c)));
+    } else {
+      enfants.push(el("div", { class: "lu", textContent: ligne.erreur || "Aucun album trouvé sur MusicBrainz." }));
+      const bouton = el("button", { type: "button", class: "petit secondaire", textContent: "🔁 Réessayer" });
+      bouton.addEventListener("click", () => reessayerLigne(ligne, bouton));
+      enfants.push(bouton);
+    }
+    return el("div", { class: "groupe-cd" }, ...enfants);
+  });
+  $("cd-candidats").replaceChildren(...groupes);
+  const n = lignesCd.filter((l) => l.choix && !(l.resultat && l.resultat.ok)).length;
+  $("btn-ajouter-cds").hidden = !lignesCd.length;
+  $("btn-ajouter-cds").disabled = !n;
+  $("btn-ajouter-cds").textContent = "Ajouter la sélection (" + n + ")";
+}
+
+$("btn-ajouter-cds").addEventListener("click", async () => {
+  const aFaire = lignesCd.filter((l) => l.choix && !(l.resultat && l.resultat.ok));
+  if (!aFaire.length) return;
+  const bouton = $("btn-ajouter-cds");
+  bouton.disabled = true;
+  const emplacement = $("cd-emplacement").value.trim();
+  let ajoutes = 0, echecs = 0;
+  try {
+    for (let i = 0; i < aFaire.length; i += 5) {
+      const paquet = aFaire.slice(i, i + 5);
+      message("msg-cd", "Ajout en cours… " + i + " sur " + aFaire.length, true);
+      try {
+        const { resultats } = await api("/musique-importer", { methode: "POST", corps: { elements: paquet.map((l) => ({ releaseId: l.choix, support: supportLigne(l), emplacement })) } });
+        resultats.forEach((r, k) => {
+          const ok = r.statut === "album_et_exemplaire" || r.statut === "exemplaire";
+          paquet[k].resultat = { ok, texte: ok ? "Ajouté ✓" : r.message || "Non ajouté" };
+          ok ? ajoutes++ : echecs++;
+        });
+      } catch (e) {
+        for (const l of paquet) l.resultat = { ok: false, texte: e.message };
+        echecs += paquet.length;
+      }
+      dessinerLignesCd();
+    }
+  } finally {
+    message("msg-cd", ajoutes + (ajoutes > 1 ? " CD ajoutés" : " CD ajouté") + (echecs ? ", " + echecs + " non ajouté(s) : regarde les badges orange." : "."), !echecs);
+    dessinerLignesCd();
+    if (ajoutes) chargerCatalogueMusique();
+  }
+});
 
 async function photoCd(fichier) {
   if (!fichier) return;
   const bouton = $("btn-photo-cd");
   bouton.disabled = true;
-  $("cd-candidats").replaceChildren();
+  lignesCd = [];
+  dessinerLignesCd();
   try {
     const codes = await codesBarresLocaux(fichier);
     if (codes.length) {
       message("msg-cd", "Code-barres lu par le téléphone, je cherche sur MusicBrainz…", true);
-      const groupes = [];
       for (const code of codes) {
         const r = await api("/musique-chercher", { methode: "POST", corps: { q: code } });
-        if (r.candidats.length) groupes.push(groupeCd("Code-barres " + code, r.candidats));
+        if (r.candidats.length) lignesCd.push(nouvelleLigneCd({ codeBarres: code }, r.candidats));
       }
-      if (groupes.length) {
+      if (lignesCd.length) {
         message("msg-cd", "");
-        $("cd-candidats").replaceChildren(...groupes);
-        return;
+        return dessinerLignesCd();
       }
     }
-    message("msg-cd", (codes.length ? "Code-barres inconnu de MusicBrainz, " : "") + "je lis la photo… (une vingtaine de secondes)", true);
+    message("msg-cd", (codes.length ? "Code-barres inconnu de MusicBrainz, " : "") + "je lis la photo… (20 secondes à 1 minute)", true);
     const r = await api("/musique-analyser-photo", { methode: "POST", corps: { image: await preparerPhoto(fichier) } });
     if (!r.disques.length) return message("msg-cd", "Je n'ai rien pu lire sur cette photo. Essaie plus près, ou tape le titre.");
     const jetons = r.jetons ? " (" + (r.jetons.entree + r.jetons.sortie) + " jetons)" : "";
-    message("msg-cd", r.disques.length + (r.disques.length > 1 ? " disques lus" : " disque lu") + jetons, true);
-    if (r.disques.length === 1 && r.disques[0].support && SUPPORTS_MUSIQUE.includes(r.disques[0].support)) $("cd-support").value = r.disques[0].support;
-    $("cd-candidats").replaceChildren(...r.disques.map((d) => {
-      const lu = [d.lu.artiste, d.lu.titre].filter(Boolean).join(" — ") || "Code-barres " + d.lu.codeBarres;
-      return groupeCd("Lu : « " + lu + " »" + (d.support ? " · " + d.support : ""), d.candidats, d.erreur || (d.confiance === "basse" ? "Lecture incertaine, vérifie" : null));
+    const nonTrouves = r.disques.filter((d) => !d.candidats.length).length;
+    message("msg-cd", r.disques.length + (r.disques.length > 1 ? " disques lus" : " disque lu") + jetons + ". Décoche ce qui ne va pas, puis « Ajouter la sélection »." + (nonTrouves ? " " + nonTrouves + " à réessayer." : ""), true);
+    lignesCd = r.disques.map((d) => nouvelleLigneCd(d.lu, d.candidats, {
+      support: SUPPORTS_MUSIQUE.includes(d.support) ? d.support : null,
+      erreur: d.erreur,
+      note: d.confiance === "basse" && d.candidats.length ? "Lecture incertaine, vérifie" : null,
     }));
+    dessinerLignesCd();
   } catch (e) {
     message("msg-cd", e.message);
   } finally {

@@ -43,7 +43,7 @@ const RELEASES = {
   },
 };
 
-let tables, appelsMb, appelsOpenAI, reponseVision;
+let tables, appelsMb, appelsOpenAI, reponseVision, occupe = 0;
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
 function evaluer(formule, id, f) {
@@ -68,10 +68,15 @@ globalThis.fetch = async (input, opts = {}) => {
     assert.match(opts.headers["User-Agent"], /MaVideotheque/);
     assert.equal(url.searchParams.get("fmt"), "json");
     appelsMb.push(url.pathname + "?" + url.searchParams.toString());
+    if (occupe > 0) { occupe--; return rep(503, {}); }
     if (url.pathname === "/ws/2/release") {
       const q = url.searchParams.get("query").toLowerCase();
       if (q === "barcode:042281646721") return rep(200, { releases: [{ ...RELEASES[REL_BREL_FR], score: 100 }] });
       if (q.includes("marquises")) return rep(200, { releases: [{ ...RELEASES[REL_BREL_DE], score: 100 }, { ...RELEASES[REL_BREL_FR], score: 99 }] });
+      if (q.includes("concert")) return rep(200, { releases: [
+        { id: "88888888-8888-8888-8888-888888888881", title: "Concert (DVD)", score: 100, "artist-credit": credit, "release-group": { id: "99999999-9999-9999-9999-999999999991", title: "Concert (DVD)" }, media: [{ format: "DVD-Video" }, { format: "DVD-Video" }] },
+        { id: "88888888-8888-8888-8888-888888888882", title: "Concert (CD)", score: 90, "artist-credit": credit, "release-group": { id: "99999999-9999-9999-9999-999999999992", title: "Concert (CD)" }, media: [{ format: "CD" }] },
+      ] });
       if (q === "barcode:3700000000000") return rep(200, { releases: [] });
       if (q.includes("bleu")) return rep(200, { releases: [{ ...RELEASES[REL_BO], score: 90 }] });
       return rep(200, { releases: [] });
@@ -106,7 +111,7 @@ globalThis.fetch = async (input, opts = {}) => {
 
 let TOM, JULIEN;
 beforeEach(() => {
-  appelsMb = []; appelsOpenAI = [];
+  appelsMb = []; appelsOpenAI = []; occupe = 0;
   reponseVision = { disques: [
     { titre: "Les Marquises", artiste: "Jacques Brel", code_barres: "0 42281 64672 1", support: "CD", confiance: "haute" },
     { titre: "Le Grand Bleu", artiste: "Various Artists", code_barres: "3700000000000", support: "Coffret CD", confiance: "basse" },
@@ -264,4 +269,28 @@ test("photo : quota journalier vérifié avant OpenAI, image invalide refusée",
   const r = await appel("musique-analyser-photo", { image: IMAGE });
   assert.equal(r.statusCode, 429);
   assert.equal(appelsOpenAI.length, 2);
+});
+
+test("MusicBrainz occupé : relance automatique, puis message si ça dure", async () => {
+  occupe = 2;
+  const r = lire(await appel("musique-chercher", { q: "marquises" }));
+  assert.equal(r.candidats[0].releaseId, REL_BREL_FR);
+  assert.equal(appelsMb.length, 3);
+  occupe = 10;
+  const k = await appel("musique-chercher", { q: "marquises" });
+  assert.equal(k.statusCode, 503);
+  assert.equal(appelsMb.length, 3 + 4); // 1 essai + 3 relances
+});
+
+test("photo : un disque introuvable faute de temps n'empêche pas les autres", async () => {
+  occupe = 4; // le premier disque échoue après ses 3 relances
+  const { disques } = lire(await appel("musique-analyser-photo", { image: IMAGE }));
+  assert.equal(disques[0].erreur, "MusicBrainz est occupé, réessaie dans quelques secondes");
+  assert.equal(disques[0].candidats.length, 0);
+  assert.equal(disques[1].candidats[0].releaseId, REL_BO);
+});
+
+test("les éditions vidéo passent après les CD", async () => {
+  const { candidats } = lire(await appel("musique-chercher", { q: "concert" }));
+  assert.deepEqual(candidats.map((c) => c.titre), ["Concert (CD)"]);
 });
