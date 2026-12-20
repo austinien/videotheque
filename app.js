@@ -387,6 +387,7 @@ function dessinerCartes() {
     const [libelle, classe] = STATUTS[e.statut] || ["?", ""];
     const badges = [el("span", { class: "badge " + classe, textContent: libelle })];
     if (e.media === "serie") badges.push(el("span", { class: "badge", textContent: "Série" }));
+    if (e.saga) badges.push(el("span", { class: "badge", textContent: "Coffret détaillé : " + e.saga }));
     if (c && c.dejaDansLaBase) {
       const sup = c.dejaDansLaBase.supports.join(", ") || "sans exemplaire";
       const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
