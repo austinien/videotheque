@@ -1,6 +1,11 @@
 # Import des films depuis des photos — mise en place
 
-Statut : **code testé localement** (tests automatisés avec OpenAI, TMDb et Airtable simulés ; écran testé dans un navigateur avec une API simulée). **Rien n'est déployé, et aucun appel réel à OpenAI ou TMDb n'a encore été fait** : le format de réponse OpenAI (API Responses, sortie JSON stricte) et la création automatique des GENRES / PERSONNES par Airtable (`typecast`) sont à vérifier au premier essai réel.
+Statut au 20 déc. 2026 : **déployé et utilisé en réel.**
+
+- 19 déc. : clé OpenAI dédiée `videotheque-api` (Restricted, Responses en écriture seule, plafond strict 3 $/mois, 360 jours) et jeton TMDb v4 dans les secrets Scaleway `OPENAI_API_KEY` / `TMDB_TOKEN` ; fonction déployée (timeout 300 s) ; PR 2, 3, 4 et 6 fusionnées.
+- Premier essai réel (3 DVD) vérifié dans Airtable : fiches complètes, GENRES et PERSONNES créés automatiquement par `typecast`, exemplaires liés. Puis import des 8 photos du premier lot : 81 films et 81 exemplaires DVD.
+- Séries (PR 6, champ `Type`) déployées après cet import : **aucune série importée à ce jour**. Les séries du premier lot (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente, Il était une fois… les Amériques) restent à importer.
+- Contrôle a posteriori : deux fiches semblent mal identifiées et sont à corriger à la main ou à réimporter — « Il était une fois en Amérique » (film de Leone, ID 311) pour le boîtier de la série animée « Il était une fois… les Amériques », et « Frankenstein » (ID 1062722, version 2025) pour un DVD sans doute plus ancien.
 
 Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 
