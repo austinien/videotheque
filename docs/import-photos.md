@@ -15,7 +15,7 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 |---|---|---|
 | Lecture d'une photo | `POST /analyser-photo` `{image}` | Non (seulement le compteur de quota) |
 | Validation | écran « Ajouter des films », dans l'app | Non |
-| Import | `POST /importer` `{elements:[{tmdbId, support, coffret?, steelbook?, emplacement?, doublon?}]}` | Oui : FILMS (si nouveau) + EXEMPLAIRES |
+| Import | `POST /importer` `{elements:[{tmdbId, support, coffret?, steelbook?, emplacement?, proprietaire?, doublon?}]}` | Oui : FILMS (si nouveau) + EXEMPLAIRES |
 
 - Les deux routes sont **réservées à un compte Admin** de la table ACCES (vérifié côté serveur à partir de la session).
 - La photo est réduite à 2048 px dans le navigateur, envoyée à OpenAI (`store: false`), puis oubliée : elle n'est stockée nulle part.
@@ -24,6 +24,7 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, boîtiers coupés au bord ignorés, mentions « Version longue », « Édition spéciale » reprises dans Édition.
 - À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
 - Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
+- Propriétaire : champ « Propriétaire » d'EXEMPLAIRES (lien vers MEMBRES, créé dans Airtable le 22 déc. 2026). À l'import, la personne connectée est proposée pour tout le lot, et chaque carte peut avoir un autre propriétaire. Le serveur refuse un identifiant absent de MEMBRES. Vide = pas renseigné ; plusieurs membres (à saisir dans Airtable) = exemplaire commun. Les cartes de films affichent « 📀 DVD à Tom ». Code testé localement, à déployer.
 - Titre introuvable : nouvelle recherche avec un titre raccourci (« Smitty le chien » → « Smitty »), carte à vérifier.
 - Coffret non détaillé (« Kenshin : la trilogie ») : la saga TMDb est cherchée et chaque film devient une carte, avec le nom du coffret.
 - Séries : cherchées dans TMDb « séries » (numérotation distincte des films), importées dans FILMS avec **Type = Série** ; Réalisateurs = créateurs de la série, Durée = durée d'un épisode, volumes / intégrale dans Édition de l'exemplaire. Le champ Type vide vaut Film (fiches antérieures). Les doublons sont détectés sur le couple (Type, ID TMDb).

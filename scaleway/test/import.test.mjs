@@ -44,6 +44,7 @@ function rechercheTmdb(q, annee) {
 // ---------- Faux Airtable ----------
 let tables, appelsOpenAI, reponseVision, reponseTags;
 function evaluer(formule, id, f) {
+  if (!formule) return true;
   const lit = (s) => JSON.parse(s);
   const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=AND\(|RECORD_ID)/) : [formule];
   return conds.some((c) => {
@@ -113,6 +114,7 @@ globalThis.fetch = async (input, opts = {}) => {
 };
 
 let TOM, JULIEN, ALIEN, EX_ALIEN;
+const M_TOM = "recMembreTom00001", M_JULIEN = "recMembreJulien01";
 
 // Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
 const fetchUnitaire = globalThis.fetch;
@@ -134,10 +136,11 @@ beforeEach(async () => {
   TOM = nouvelId(); JULIEN = nouvelId(); ALIEN = nouvelId(); EX_ALIEN = nouvelId();
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true },
+      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Membre: [M_TOM], Actif: true, Admin: true },
       [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true },
     },
     COMPTEURS: {},
+    MEMBRES: { [M_TOM]: { "Prénom": "Tom" }, [M_JULIEN]: { "Prénom": "Julien" } },
     FILMS: { [ALIEN]: { Titre: "alien", "ID TMDb": 348, EXEMPLAIRES: [EX_ALIEN] } },
     EXEMPLAIRES: { [EX_ALIEN]: { Exemplaire: "alien — DVD", Film: [ALIEN], Support: "DVD" } },
   };
@@ -337,4 +340,20 @@ test("similarité de titres tolérante aux accents et à la ponctuation", () => 
   assert.equal(_interne.similarite("L'Odyssée de Pi", "l odyssee de pi"), 1);
   assert.ok(_interne.similarite("Interstelar", "Interstellar") > 0.85);
   assert.ok(_interne.similarite("Heat", "Collateral") < 0.2);
+});
+
+test("propriétaire : membres proposés à l'analyse, enregistré sur l'exemplaire, refusé si inconnu", async () => {
+  const a = lire(await appel("analyser-photo", { image: IMAGE }));
+  assert.deepEqual(a.membres, [{ id: M_JULIEN, prenom: "Julien" }, { id: M_TOM, prenom: "Tom" }]);
+  assert.equal(a.moi, M_TOM);
+
+  const r = await appel("importer", { elements: [{ tmdbId: 949, support: "DVD", proprietaire: M_JULIEN }, { tmdbId: 348, support: "Blu-ray" }] });
+  const [avec, sans] = lire(r).resultats.map((x) => tables.EXEMPLAIRES[x.exemplaireId]);
+  assert.deepEqual(avec["Propriétaire"], [M_JULIEN]);
+  assert.ok(!("Propriétaire" in sans)); // non choisi = laissé vide
+
+  const avant = nbEx();
+  for (const proprietaire of ["recInconnu0000001", "Julien", { x: 1 }])
+    assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "Blu-ray", proprietaire }] })).statusCode, 400);
+  assert.equal(nbEx(), avant);
 });

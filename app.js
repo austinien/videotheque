@@ -51,6 +51,8 @@ function afficherApp(membre) {
 function deconnecterLocalement(texte) {
   localStorage.removeItem(CLE_JETON);
   membreConnecte = null;
+  membresImport = []; // le propriétaire par défaut dépend de la personne connectée
+  $("bloc-proprietaire").hidden = true;
   catalogueMusique = null;
   $("grille-musique").replaceChildren();
   lignesCd = [];
@@ -220,6 +222,7 @@ function afficherRecommandation(r) {
         f.realisateurs && f.realisateurs.length ? el("div", { class: "lu", textContent: "De " + f.realisateurs.join(", ") }) : null,
         f.acteurs && f.acteurs.length ? el("div", { class: "lu", textContent: "Avec " + f.acteurs.join(", ") }) : null,
         ligneNotes(f),
+        ligneProprietaires(f),
         el("div", {}, ...badges),
         f.resume ? blocResume(f.resume) : null,
         f.raison ? el("p", { class: "reco-raison" }, el("strong", { textContent: "Pourquoi : " }), f.raison) : null,
@@ -343,6 +346,12 @@ function ligneNotes(film) {
   return parts.length ? el("div", { class: "notes-publiques", textContent: "★ " + parts.join(" · ") }) : null;
 }
 
+// À qui appartiennent les exemplaires : « 📀 DVD à Tom · Blu-ray à Julien ».
+function ligneProprietaires(film) {
+  const parts = [...new Set((film.exemplaires || []).map((x) => (x.support || "Exemplaire") + " à " + x.proprietaires.join(" et ")))];
+  return parts.length ? el("div", { class: "lu", textContent: "📀 " + parts.join(" · ") }) : null;
+}
+
 // Avis des autres membres (lecture seule) : « Julien 8/10 · de mémoire · “commentaire” ».
 function blocFamille(film) {
   const liste = film.avisFamille || [];
@@ -371,6 +380,7 @@ async function chercherFilmAvis() {
           el("div", { class: "reco-titre", textContent: f.titre }),
           infos ? el("div", { class: "lu", textContent: infos }) : null,
           ligneNotes(f),
+          ligneProprietaires(f),
           blocFamille(f),
           blocAvis(f)));
     }));
@@ -402,6 +412,26 @@ const STATUTS = {
   a_identifier: ["Coffret ou titre à identifier", "alerte"],
 };
 let lignesImport = [];
+let membresImport = []; // [{ id, prenom }], reçus avec la lecture d'une photo
+
+function optionsProprietaire() {
+  return [el("option", { value: "", textContent: "Propriétaire ?" }), ...membresImport.map((m) => el("option", { value: m.id, textContent: "À " + m.prenom }))];
+}
+
+// Le propriétaire du lot est la personne connectée par défaut ; chaque carte peut en avoir un autre.
+function recevoirMembres(r) {
+  if (!Array.isArray(r.membres) || membresImport.length) return;
+  membresImport = r.membres;
+  $("proprietaire").replaceChildren(...optionsProprietaire());
+  $("proprietaire").value = membresImport.some((m) => m.id === r.moi) ? r.moi : "";
+  $("bloc-proprietaire").hidden = !membresImport.length;
+}
+
+$("proprietaire").addEventListener("change", () => {
+  // Changer le propriétaire du lot l'applique à toutes les cartes pas encore importées.
+  for (const l of lignesImport) if (!(l.resultat && l.resultat.ok)) l.proprietaire = $("proprietaire").value;
+  dessinerCartes();
+});
 
 function el(tag, props = {}, ...enfants) {
   const e = document.createElement(tag);
@@ -466,7 +496,12 @@ function dessinerCartes() {
       coche.addEventListener("change", () => { ligne.importer = coche.checked; dessinerCartes(); });
       const steel = el("input", { type: "checkbox", checked: ligne.steelbook, id: "steel-" + ligne.n });
       steel.addEventListener("change", () => { ligne.steelbook = steel.checked; });
-      corps.append(select, support,
+      const proprietaire = membresImport.length ? el("select", { "aria-label": "Propriétaire" }, ...optionsProprietaire()) : null;
+      if (proprietaire) {
+        proprietaire.value = ligne.proprietaire || "";
+        proprietaire.addEventListener("change", () => { ligne.proprietaire = proprietaire.value; });
+      }
+      corps.append(select, support, ...(proprietaire ? [proprietaire] : []),
         el("div", { class: "ligne" },
           el("span", {}, coche, " ", el("label", { htmlFor: "imp-" + ligne.n, textContent: "Importer" })),
           el("span", {}, steel, " ", el("label", { htmlFor: "steel-" + ligne.n, textContent: "Steelbook" }))));
@@ -493,7 +528,7 @@ function ajouterResultat(r, photo) {
   r.elements.forEach((e) => { if (e.support) freq[e.support] = (freq[e.support] || 0) + 1; });
   const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
   for (const e of r.elements) {
-    const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, importer: false };
+    const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, proprietaire: $("proprietaire").value, importer: false };
     ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable;
     lignesImport.push(ligne);
     // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
@@ -526,6 +561,7 @@ async function traiterFile() {
       try {
         const image = await preparerPhoto(fichier);
         const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
+        recevoirMembres(r);
         ajouterResultat(r, ++numeroPhoto);
         b.lus++;
         b.boitiers += r.elements.length;
@@ -573,6 +609,7 @@ $("btn-importer").addEventListener("click", async () => {
           elements: lot.map((l) => ({
             tmdbId: l.choix, media: l.element.media, support: l.support, steelbook: l.steelbook,
             coffret: l.element.coffret || undefined, edition: l.element.edition || undefined, emplacement: emplacement || undefined,
+            proprietaire: l.proprietaire || undefined,
             doublon: l.confirmerDoublon === true,
           })),
         },
