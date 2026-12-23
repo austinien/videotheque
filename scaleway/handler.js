@@ -106,6 +106,7 @@ async function handle(event) {
     }
     if (route === "analyser-photo" && methode === "POST")
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
+    if (route === "chercher-tmdb" && methode === "POST") return json(200, await chercherTmdb(session, lireCorps(event)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
     if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
@@ -1535,6 +1536,23 @@ async function existantsParTmdb(refs) {
       res.set(cleMedia(media, Number(f.fields[FF.idTmdb])), { filmId: f.id, titre: f.fields[FF.titre], exIds: f.fields[FF.exemplaires] || [], exemplaires: [] });
     }
   }
+  return joindreExemplaires(res);
+}
+
+// Fiches créées à la main (sans ID TMDb) : reconnues par leur titre. refs : [{ cle, titre }].
+async function existantsParTitre(refs) {
+  const res = new Map();
+  for (const { cle, titre } of refs) {
+    if (res.has(cle)) continue;
+    const films = await chercherTout(TABLE_FILMS, `{${FF.titre}}=${chaineFormule(titre)}`, [FF.titre, FF.idTmdb, FF.exemplaires, FF.type]);
+    const f = films.find((x) => !x.fields[FF.idTmdb] && (x.fields[FF.type] === TYPE_SERIE) === cle.startsWith("libre:serie:"));
+    if (f) res.set(cle, { filmId: f.id, titre: f.fields[FF.titre], exIds: f.fields[FF.exemplaires] || [], exemplaires: [] });
+  }
+  return joindreExemplaires(res);
+}
+
+// Complète chaque film trouvé avec ses exemplaires (support, coffret).
+async function joindreExemplaires(res) {
   const exIds = [...res.values()].flatMap((v) => v.exIds);
   const exParId = new Map();
   for (let i = 0; i < exIds.length; i += 40) {
@@ -1551,6 +1569,42 @@ async function existantsParTmdb(refs) {
     delete v.exIds;
   }
   return res;
+}
+
+// Ajoute à chaque candidat ce que la collection contient déjà.
+async function signalerExistants(elements) {
+  const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => ({ media: e.media, id: c.tmdbId }))));
+  for (const e of elements) {
+    for (const c of e.candidats) {
+      const ex = existants.get(cleMedia(e.media, c.tmdbId));
+      c.dejaDansLaBase = ex ? { filmId: ex.filmId, supports: ex.exemplaires.map((x) => x.support).filter(Boolean), exemplaires: ex.exemplaires.length } : null;
+    }
+  }
+}
+
+// Type inconnu : cherche parmi les films et les séries, et garde la catégorie dont le titre ressemble le plus (film à égalité).
+async function candidatsToutMedia(titre, annee, { titreOriginal = null, personnes = [] } = {}) {
+  const film = await candidatsTmdb(titre, annee, { titreOriginal, personnes, media: "film" });
+  const serie = await candidatsTmdb(titre, annee, { titreOriginal, media: "serie" });
+  const mieux = (l) => (l.length ? l[0].similarite : 0);
+  return mieux(serie) > mieux(film) ? { media: "serie", candidats: serie } : { media: "film", candidats: film };
+}
+
+// ----- /chercher-tmdb { titre, media } : corriger une carte ou ajouter un DVD sans photo (gratuit, n'écrit rien) -----
+async function chercherTmdb(session, corps) {
+  exigerAdmin(session);
+  if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
+  if (typeof corps.titre !== "string") throw new HttpError(400, "Titre invalide");
+  let titre = corps.titre.trim().slice(0, 200);
+  if (!titre) throw new HttpError(400, "Écris un titre");
+  if (!MEDIAS.includes(corps.media)) throw new HttpError(400, "Type invalide");
+  // « Jane Eyre 2011 » ou « Jane Eyre (2011) » : l'année en fin de titre sert de filtre.
+  const m = /^(.+?)[\s(]+((?:18|19|20)\d{2})\)?$/.exec(titre);
+  let candidats = m ? await candidatsTmdb(m[1].trim(), Number(m[2]), { media: corps.media }) : [];
+  if (!candidats.length) candidats = await candidatsTmdb(titre, null, { media: corps.media });
+  const element = { media: corps.media, candidats };
+  await signalerExistants([element]);
+  return { ...element, membres: await listeMembres(), moi: texteChamp(session.acces.fields["Membre"]) || null };
 }
 
 // ----- /analyser-photo -----
@@ -1627,7 +1681,12 @@ async function analyserPhoto(session, corps) {
             }],
           }));
       }
-      if (!MEDIAS.includes(o.type) || !titre) return base;
+      if (!titre) return base;
+      if (!MEDIAS.includes(o.type)) {
+        // Film, série ou coffret mal cerné par l'IA (ex. « Jane Eyre ») : on cherche quand même, la carte reste à vérifier.
+        const { media, candidats } = await candidatsToutMedia(titre, annee, base);
+        return candidats.length ? { ...base, media, candidats, typeIncertain: true } : base;
+      }
       base.media = o.type;
       base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes, media: o.type });
       return base;
@@ -1638,16 +1697,13 @@ async function analyserPhoto(session, corps) {
     }
   })).flat();
 
-  const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => ({ media: e.media, id: c.tmdbId }))));
+  await signalerExistants(elements);
   for (const e of elements) {
-    for (const c of e.candidats) {
-      const ex = existants.get(cleMedia(e.media, c.tmdbId));
-      c.dejaDansLaBase = ex ? { filmId: ex.filmId, supports: ex.exemplaires.map((x) => x.support).filter(Boolean), exemplaires: ex.exemplaires.length } : null;
-    }
     const meilleur = e.candidats[0];
     const ecart = e.candidats[1] ? meilleur.score - e.candidats[1].score : 1;
     e.statut =
-      !MEDIAS.includes(e.type) ? "a_identifier"
+      e.typeIncertain ? "a_verifier"
+      : !MEDIAS.includes(e.type) ? "a_identifier"
       : !meilleur ? "introuvable"
       : (meilleur.similarite >= 0.8 || meilleur.personneConfirmee) && ecart >= 0.15 && e.confianceLecture !== "basse" && e.support ? "sur"
       : "a_verifier";
@@ -1696,8 +1752,11 @@ Durée : ${d.runtime || "?"} min${media === "serie" ? " par épisode" : ""}`;
 // ----- /importer -----
 function validerElement(e) {
   if (!e || typeof e !== "object") throw new HttpError(400, "Élément invalide");
-  const tmdbId = Number(e.tmdbId);
-  if (!Number.isInteger(tmdbId) || tmdbId <= 0) throw new HttpError(400, "ID TMDb invalide");
+  // titreLibre : DVD absent de TMDb (concert, promo…), ajouté avec son seul titre.
+  const libre = e.titreLibre !== undefined && e.titreLibre !== null;
+  if (libre && (typeof e.titreLibre !== "string" || !e.titreLibre.trim())) throw new HttpError(400, "Titre invalide");
+  const tmdbId = libre ? null : Number(e.tmdbId);
+  if (!libre && (!Number.isInteger(tmdbId) || tmdbId <= 0)) throw new HttpError(400, "ID TMDb invalide");
   if (!SUPPORTS.includes(e.support)) throw new HttpError(400, "Support invalide");
   const media = e.media === undefined ? "film" : e.media;
   if (!MEDIAS.includes(media)) throw new HttpError(400, "Type invalide");
@@ -1706,6 +1765,7 @@ function validerElement(e) {
   if (proprietaire !== null && (typeof proprietaire !== "string" || !ID_REC.test(proprietaire))) throw new HttpError(400, "Propriétaire invalide");
   return {
     tmdbId,
+    titreLibre: libre ? e.titreLibre.trim().slice(0, 200) : null,
     media,
     proprietaire,
     support: e.support,
@@ -1729,7 +1789,11 @@ async function importer(session, corps) {
     if (elements.some((e) => e.proprietaire && !membres.has(e.proprietaire))) throw new HttpError(400, "Propriétaire inconnu");
   }
 
-  const existants = await existantsParTmdb(elements.map((e) => ({ media: e.media, id: e.tmdbId })));
+  const cleElement = (e) => (e.titreLibre ? `libre:${e.media}:${normaliser(e.titreLibre) || e.titreLibre}` : cleMedia(e.media, e.tmdbId));
+  const existants = new Map([
+    ...(await existantsParTmdb(elements.filter((e) => !e.titreLibre).map((e) => ({ media: e.media, id: e.tmdbId })))),
+    ...(await existantsParTitre(elements.filter((e) => e.titreLibre).map((e) => ({ cle: cleElement(e), titre: e.titreLibre })))),
+  ]);
   const jour = new Date().toISOString().slice(0, 10);
   const resultats = new Array(elements.length);
 
@@ -1739,7 +1803,7 @@ async function importer(session, corps) {
   const exemplaires = []; // { e, k, cle }
   const supportsPrevus = new Map(); // cle → Set(support)
   for (const [k, e] of elements.entries()) {
-    const cle = cleMedia(e.media, e.tmdbId);
+    const cle = cleElement(e);
     const film = existants.get(cle);
     const prevus = supportsPrevus.get(cle) || new Set();
     const deja = (film ? film.exemplaires.some((x) => x.support === e.support) : false) || prevus.has(e.support);
@@ -1758,6 +1822,11 @@ async function importer(session, corps) {
   const nouveaux = [];
   for (const cle of aCreer.keys()) {
     const e = exemplaires.find((x) => x.cle === cle).e;
+    if (e.titreLibre) {
+      // Sans fiche TMDb : titre et type seulement, à compléter plus tard (« À vérifier » coché).
+      nouveaux.push({ cle, champs: { [FF.titre]: e.titreLibre, [FF.aEnrichir]: false, [FF.aVerifier]: true, [FF.type]: e.media === "serie" ? TYPE_SERIE : TYPE_FILM } });
+      continue;
+    }
     try {
       let d;
       if (e.media === "serie") {

@@ -421,3 +421,44 @@ test("photo : un gros carton n'est jamais coupé en silence", async () => {
   assert.equal(r.elements.length, 150);
   assert.match(r.illisibles[0], /^3 titres lus en trop/);
 });
+
+test("carte au type incertain : cherchée quand même, à vérifier", async () => {
+  reponseVision.objets = [
+    { ...reponseVision.objets[2], type: "inconnu" },
+    { ...reponseVision.objets[3], type: "inconnu" },
+    { ...reponseVision.objets[2], type: "inconnu", titre_lu: "De Palmas Live 2002", titre_probable: "De Palmas Live 2002" },
+  ];
+  const [film, serie, rien] = lire(await appel("analyser-photo", { image: IMAGE })).elements;
+  assert.deepEqual([film.media, film.choix, film.statut, film.typeIncertain], ["film", 157336, "a_verifier", true]);
+  assert.deepEqual([serie.media, serie.choix], ["serie", 1001]);
+  assert.deepEqual([rien.statut, rien.candidats], ["a_identifier", []]);
+});
+
+test("chercher-tmdb : admin seulement, année en fin de titre, existant signalé, rien d'écrit", async () => {
+  assert.equal((await appel("chercher-tmdb", { titre: "Crash", media: "film" }, JULIEN)).statusCode, 403);
+  assert.equal((await appel("chercher-tmdb", { titre: " ", media: "film" })).statusCode, 400);
+  assert.equal((await appel("chercher-tmdb", { titre: "Crash", media: "disque" })).statusCode, 400);
+  for (const titre of ["Crash 1996", "Crash (1996)"]) assert.equal(lire(await appel("chercher-tmdb", { titre, media: "film" })).candidats[0].tmdbId, 884);
+  const r = lire(await appel("chercher-tmdb", { titre: "Alien", media: "film" }));
+  assert.equal(r.candidats.find((c) => c.tmdbId === 348).dejaDansLaBase.exemplaires, 1);
+  assert.equal(r.membres.length, 2);
+  assert.deepEqual(lire(await appel("chercher-tmdb", { titre: "Zzz", media: "film" })).candidats, []);
+  assert.equal(nbFilms(), 1);
+  assert.equal(appelsOpenAI.length, 0);
+  assert.equal(Object.keys(tables.COMPTEURS).length, 0);
+});
+
+test("import sans fiche TMDb : titre seul, reconnu ensuite par son titre", async () => {
+  const live = { titreLibre: "De Palmas Live 2002", support: "DVD" };
+  const [a, b, heat] = lire(await appel("importer", { elements: [live, { ...live, titreLibre: "de palmas, live 2002" }, { tmdbId: 949, support: "DVD" }] })).resultats;
+  assert.deepEqual([a.statut, b.statut, heat.statut], ["film_et_exemplaire", "doublon", "film_et_exemplaire"]);
+  const fiche = tables.FILMS[a.filmId];
+  assert.equal(fiche.Titre, "De Palmas Live 2002");
+  assert.equal(fiche["ID TMDb"], undefined);
+  assert.equal(fiche["À vérifier"], true);
+  assert.equal(lire(await appel("importer", { elements: [live] })).resultats[0].statut, "doublon");
+  assert.equal(lire(await appel("importer", { elements: [{ ...live, support: "Blu-ray" }] })).resultats[0].statut, "exemplaire");
+  // une fiche TMDb du même titre n'est pas confondue avec un ajout à la main
+  assert.equal(lire(await appel("importer", { elements: [{ titreLibre: "alien", support: "DVD" }] })).resultats[0].statut, "film_et_exemplaire");
+  assert.equal((await appel("importer", { elements: [{ titreLibre: " ", support: "DVD" }] })).statusCode, 400);
+});
