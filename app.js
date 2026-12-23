@@ -520,8 +520,9 @@ function dessinerCartes() {
 }
 
 let compteurLignes = 0;
-const PHOTOS_MAX = 10; // par sélection ; le serveur garde son quota journalier
-let numeroPhoto = 0;
+const PHOTOS_MAX = 30; // en attente à la fois ; le serveur garde son quota journalier
+let numeroPhoto = 0; // rang de chaque photo choisie, lue ou non : c'est le numéro affiché partout
+let photosEchouees = []; // [{ fichier, numero, cause }], gardées pour pouvoir les relire
 
 function ajouterResultat(r, photo) {
   // Support non lu : on propose le support le plus fréquent de la photo, signalé « supposé ».
@@ -538,49 +539,89 @@ function ajouterResultat(r, photo) {
 }
 
 // File d'attente : on peut reprendre une photo pendant que la précédente est lue.
-const file = [];
+const file = []; // [{ fichier, numero }]
 let fileEnCours = false;
 let bilanFile = null;
 
 function ajouterAFile(fichiers) {
-  if (!bilanFile) bilanFile = { lus: 0, boitiers: 0, entree: 0, sortie: 0, erreur: "", ignores: 0, total: 0 };
+  ajouterPhotos(fichiers.map((fichier) => ({ fichier, numero: ++numeroPhoto })));
+}
+
+function ajouterPhotos(photos) {
+  if (!photos.length) return;
+  if (!bilanFile) bilanFile = { lus: 0, boitiers: 0, entree: 0, sortie: 0, vues: 0, total: 0 };
   const place = Math.max(0, PHOTOS_MAX - file.length);
-  bilanFile.ignores += Math.max(0, fichiers.length - place);
-  for (const f of fichiers.slice(0, place)) { file.push(f); bilanFile.total++; }
+  for (const p of photos.slice(0, place)) { file.push(p); bilanFile.total++; }
+  for (const p of photos.slice(place)) photosEchouees.push({ ...p, cause: "pas envoyée, " + PHOTOS_MAX + " photos au maximum à la fois" });
   if (!fileEnCours) traiterFile();
+}
+
+// Photos non lues : une ligne par photo avec sa cause, et un bouton pour les relire sans les rechoisir.
+function dessinerEchecs() {
+  const n = photosEchouees.length;
+  if (!n) return $("echecs-photos").replaceChildren();
+  const relire = el("button", { type: "button", class: "secondaire", disabled: fileEnCours, textContent: n > 1 ? "🔁 Relire ces " + n + " photos" : "🔁 Relire cette photo" });
+  relire.addEventListener("click", () => {
+    const photos = photosEchouees.map(({ fichier, numero }) => ({ fichier, numero }));
+    photosEchouees = [];
+    ajouterPhotos(photos);
+  });
+  $("echecs-photos").replaceChildren(
+    el("strong", { textContent: n > 1 ? n + " photos non lues" : "1 photo non lue" }),
+    el("ul", {}, ...photosEchouees.map((p) => el("li", { textContent: "Photo " + p.numero + (p.fichier.name ? " (" + p.fichier.name + ")" : "") + " : " + p.cause }))),
+    relire
+  );
+}
+
+async function lirePhoto(fichier) {
+  let image;
+  try {
+    image = await preparerPhoto(fichier);
+  } catch {
+    throw new Error("le navigateur n'arrive pas à ouvrir cette image, essaie en JPEG");
+  }
+  try {
+    return await api("/analyser-photo", { methode: "POST", corps: { image } });
+  } catch (e) {
+    if (e instanceof TypeError) throw new Error("la connexion a été coupée pendant la lecture");
+    throw e;
+  }
 }
 
 async function traiterFile() {
   fileEnCours = true;
   $("btn-importer").disabled = true;
   const b = bilanFile;
+  dessinerEchecs();
   try {
     while (file.length) {
-      const fichier = file.shift();
-      const rang = b.lus + 1 + (b.erreur ? 1 : 0);
-      message("msg-import", "Lecture de la photo " + rang + " sur " + b.total + "… (20 à 60 secondes chacune)" + (file.length ? "" : " Tu peux déjà prendre la suivante."));
+      const { fichier, numero } = file.shift();
+      b.vues++;
+      message("msg-import", "Lecture de la photo " + numero + " (" + b.vues + " sur " + b.total + ")… 20 secondes à 2 minutes chacune." + (file.length ? "" : " Tu peux déjà prendre la suivante."));
       try {
-        const image = await preparerPhoto(fichier);
-        const r = await api("/analyser-photo", { methode: "POST", corps: { image } });
+        const r = await lirePhoto(fichier);
         recevoirMembres(r);
-        ajouterResultat(r, ++numeroPhoto);
+        ajouterResultat(r, numero);
         b.lus++;
         b.boitiers += r.elements.length;
         if (r.usage) { b.entree += r.usage.entree; b.sortie += r.usage.sortie; }
         dessinerCartes();
       } catch (e) {
-        b.erreur = "Photo " + rang + " : " + e.message;
-        if (/quota|crédit|Connexion|Session|administrateur/i.test(e.message)) { b.ignores += file.length; file.length = 0; } // inutile d'insister
+        photosEchouees.push({ fichier, numero, cause: e.message });
+        if (/quota|crédit|Connexion requise|Session|administrateur/i.test(e.message)) // inutile d'insister
+          for (const p of file.splice(0)) photosEchouees.push({ ...p, cause: "pas envoyée, arrêt après la photo " + numero });
+        dessinerEchecs();
       }
     }
   } finally {
     const bilan = b.lus + " photo(s) lue(s), " + b.boitiers + " boîtier(s)" + (b.entree ? " · " + b.entree + " + " + b.sortie + " jetons" : "") + ".";
-    const reste = b.ignores > 0 ? " " + b.ignores + " photo(s) non traitée(s)." : "";
-    message("msg-import", b.erreur ? bilan + " " + b.erreur + reste : bilan + " Vérifie les cartes orange, puis importe." + reste, !b.erreur && !reste);
+    const echecs = photosEchouees.length;
+    message("msg-import", bilan + (b.lus ? " Vérifie les cartes orange, puis importe." : "") + (echecs ? " Les photos non lues sont listées ci-dessous." : ""), !echecs);
     bilanFile = null;
     fileEnCours = false;
     $("btn-importer").disabled = false;
     dessinerCartes();
+    dessinerEchecs();
   }
 }
 
@@ -688,7 +729,7 @@ $("btn-copie-neon").addEventListener("click", async () => {
   }
 });
 
-$("btn-vider").addEventListener("click", () => { lignesImport = []; numeroPhoto = 0; dessinerCartes(); message("msg-import", ""); });
+$("btn-vider").addEventListener("click", () => { lignesImport = []; photosEchouees = []; if (!fileEnCours) numeroPhoto = 0; dessinerCartes(); dessinerEchecs(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
 // ---------- Onglets Films / Musique ----------

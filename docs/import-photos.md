@@ -30,9 +30,12 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - Séries : cherchées dans TMDb « séries » (numérotation distincte des films), importées dans FILMS avec **Type = Série** ; Réalisateurs = créateurs de la série, Durée = durée d'un épisode, volumes / intégrale dans Édition de l'exemplaire. Le champ Type vide vaut Film (fiches antérieures). Les doublons sont détectés sur le couple (Type, ID TMDb).
 - Le scénario Make de recommandation lit toute la table FILMS : les séries peuvent donc être proposées. À filtrer plus tard (`{Type}!="Série"`) si ce n'est pas souhaité.
 
+- Photo non lue : l'écran liste chaque photo concernée avec son numéro (son rang dans la sélection) et la cause, et « Relire » les renvoie sans les rechoisir. Chaque relecture compte dans le quota du jour. Un titre que TMDb ne peut pas chercher sort « introuvable » au lieu de faire échouer la photo entière.
+- Limite de réponse de l'IA : 16 000 jetons par photo (réflexion comprise) et 180 s. Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
+
 ## Coûts
 
-- Lecture : modèle `OPENAI_MODELE_VISION` (défaut `gpt-6.1-terra`, 1 $ / 5 $ par million de jetons en entrée / sortie au 19 déc. 2026). Le nombre de jetons de chaque photo s'affiche à l'écran.
+- Lecture : modèle `OPENAI_MODELE_VISION` (défaut `gpt-6.1-terra`, 1 $ / 5 $ par million de jetons en entrée / sortie au 19 déc. 2026). Le nombre de jetons de chaque photo s'affiche à l'écran. `OPENAI_EFFORT_VISION` (facultatif, ex. `low`) réduit la réflexion, donc la durée et le coût.
 - Tags et résumé : `OPENAI_MODELE_TEXTE` (défaut `gpt-6-luna`), un appel par **nouveau** film.
 - Quota : `PHOTOS_QUOTA_JOUR` (défaut 30 photos par jour pour toute la famille), vérifié **avant** l'appel OpenAI.
 - La limite de dépense du projet OpenAI affichée « Limit not enforced » ne bloque rien. Le plafond réel est le crédit prépayé, si la recharge automatique est désactivée.
