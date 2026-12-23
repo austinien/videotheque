@@ -445,14 +445,23 @@ function el(tag, props = {}, ...enfants) {
   return e;
 }
 
-// Réduit la photo (2048 px max) et la convertit en JPEG pour limiter le coût et la taille.
-async function preparerPhoto(fichier) {
+// Réduit la photo et la convertit en JPEG pour limiter le coût et la taille.
+// Films : 3200 px, pour que les petites tranches d'un carton restent lisibles.
+const IMAGE_MAX = 3_700_000; // le serveur refuse au-delà de 3,8 M de caractères
+async function preparerPhoto(fichier, cote = 2048) {
   const bitmap = await createImageBitmap(fichier);
-  const echelle = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+  const echelle = Math.min(1, cote / Math.max(bitmap.width, bitmap.height));
   const canvas = el("canvas", { width: Math.round(bitmap.width * echelle), height: Math.round(bitmap.height * echelle) });
-  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
-  return canvas.toDataURL("image/jpeg", 0.85);
+  let image;
+  for (const qualite of [0.85, 0.75, 0.6, 0.45]) {
+    image = canvas.toDataURL("image/jpeg", qualite);
+    if (image.length <= IMAGE_MAX) break;
+  }
+  return image;
 }
 
 function choixCourant(ligne) {
@@ -522,6 +531,7 @@ function dessinerCartes() {
 let compteurLignes = 0;
 const PHOTOS_MAX = 30; // en attente à la fois ; le serveur garde son quota journalier
 let numeroPhoto = 0; // rang de chaque photo choisie, lue ou non : c'est le numéro affiché partout
+let photosIncompletes = []; // [{ numero, illisibles }] : boîtiers vus mais non reconnus
 let photosEchouees = []; // [{ fichier, numero, cause }], gardées pour pouvoir les relire
 
 function ajouterResultat(r, photo) {
@@ -531,7 +541,7 @@ function ajouterResultat(r, photo) {
   const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
   for (const e of r.elements) {
     const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, proprietaire: $("proprietaire").value, importer: false };
-    ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable;
+    ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable && e.confianceLecture !== "basse"; // titre deviné : à cocher soi-même
     lignesImport.push(ligne);
     // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
     if (dejaDansLaListe(ligne)) ligne.importer = false;
@@ -549,7 +559,7 @@ function ajouterAFile(fichiers) {
 
 function ajouterPhotos(photos) {
   if (!photos.length) return;
-  if (!bilanFile) bilanFile = { lus: 0, boitiers: 0, entree: 0, sortie: 0, vues: 0, total: 0 };
+  if (!bilanFile) bilanFile = { lus: 0, boitiers: 0, vus: 0, entree: 0, sortie: 0, vues: 0, total: 0 };
   const place = Math.max(0, PHOTOS_MAX - file.length);
   for (const p of photos.slice(0, place)) { file.push(p); bilanFile.total++; }
   for (const p of photos.slice(place)) photosEchouees.push({ ...p, cause: "pas envoyée, " + PHOTOS_MAX + " photos au maximum à la fois" });
@@ -559,7 +569,12 @@ function ajouterPhotos(photos) {
 // Photos non lues : une ligne par photo avec sa cause, et un bouton pour les relire sans les rechoisir.
 function dessinerEchecs() {
   const n = photosEchouees.length;
-  if (!n) return $("echecs-photos").replaceChildren();
+  const incompletes = photosIncompletes.length
+    ? [el("strong", { textContent: "DVD vus mais non reconnus" }),
+      el("ul", {}, ...photosIncompletes.flatMap((p) => p.illisibles.map((t) => el("li", { textContent: "Photo " + p.numero + " : " + t })))),
+      el("p", { textContent: "Reprends-les de plus près, tranches bien nettes." })]
+    : [];
+  if (!n) return $("echecs-photos").replaceChildren(...incompletes);
   const relire = el("button", { type: "button", class: "secondaire", disabled: fileEnCours, textContent: n > 1 ? "🔁 Relire ces " + n + " photos" : "🔁 Relire cette photo" });
   relire.addEventListener("click", () => {
     const photos = photosEchouees.map(({ fichier, numero }) => ({ fichier, numero }));
@@ -569,14 +584,15 @@ function dessinerEchecs() {
   $("echecs-photos").replaceChildren(
     el("strong", { textContent: n > 1 ? n + " photos non lues" : "1 photo non lue" }),
     el("ul", {}, ...photosEchouees.map((p) => el("li", { textContent: "Photo " + p.numero + (p.fichier.name ? " (" + p.fichier.name + ")" : "") + " : " + p.cause }))),
-    relire
+    relire,
+    ...incompletes
   );
 }
 
 async function lirePhoto(fichier) {
   let image;
   try {
-    image = await preparerPhoto(fichier);
+    image = await preparerPhoto(fichier, 3200);
   } catch {
     throw new Error("le navigateur n'arrive pas à ouvrir cette image, essaie en JPEG");
   }
@@ -602,6 +618,9 @@ async function traiterFile() {
         const r = await lirePhoto(fichier);
         recevoirMembres(r);
         ajouterResultat(r, numero);
+        if (r.illisibles && r.illisibles.length) photosIncompletes.push({ numero, illisibles: r.illisibles });
+        b.vus += Math.max(r.boitiersVus || 0, r.elements.length);
+        dessinerEchecs();
         b.lus++;
         b.boitiers += r.elements.length;
         if (r.usage) { b.entree += r.usage.entree; b.sortie += r.usage.sortie; }
@@ -614,7 +633,7 @@ async function traiterFile() {
       }
     }
   } finally {
-    const bilan = b.lus + " photo(s) lue(s), " + b.boitiers + " boîtier(s)" + (b.entree ? " · " + b.entree + " + " + b.sortie + " jetons" : "") + ".";
+    const bilan = b.lus + " photo(s) lue(s), " + b.boitiers + " titre(s) lu(s)" + (b.vus > b.boitiers ? " pour " + b.vus + " boîtiers visibles" : "") + (b.entree ? " · " + b.entree + " + " + b.sortie + " jetons" : "") + ".";
     const echecs = photosEchouees.length;
     message("msg-import", bilan + (b.lus ? " Vérifie les cartes orange, puis importe." : "") + (echecs ? " Les photos non lues sont listées ci-dessous." : ""), !echecs);
     bilanFile = null;
@@ -729,7 +748,7 @@ $("btn-copie-neon").addEventListener("click", async () => {
   }
 });
 
-$("btn-vider").addEventListener("click", () => { lignesImport = []; photosEchouees = []; if (!fileEnCours) numeroPhoto = 0; dessinerCartes(); dessinerEchecs(); message("msg-import", ""); });
+$("btn-vider").addEventListener("click", () => { lignesImport = []; photosEchouees = []; photosIncompletes = []; if (!fileEnCours) numeroPhoto = 0; dessinerCartes(); dessinerEchecs(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
 // ---------- Onglets Films / Musique ----------

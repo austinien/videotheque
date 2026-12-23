@@ -254,3 +254,6 @@ button.album .lu { font-size: 13px; line-height: 1.3; }
 .echecs:not(:empty) { margin: 12px 0; padding: 12px 14px; border-radius: 12px; background: var(--alerte-fond); color: var(--alerte); }
 .echecs ul { margin: 6px 0 10px; padding-left: 20px; }
 .echecs li { overflow-wrap: anywhere; }
+.echecs strong { display: block; }
+.echecs button + strong { margin-top: 14px; }
+.echecs p { margin: 0; }

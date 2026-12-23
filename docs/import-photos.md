@@ -18,10 +18,10 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 | Import | `POST /importer` `{elements:[{tmdbId, support, coffret?, steelbook?, emplacement?, proprietaire?, doublon?}]}` | Oui : FILMS (si nouveau) + EXEMPLAIRES |
 
 - Les deux routes sont **réservées à un compte Admin** de la table ACCES (vérifié côté serveur à partir de la session).
-- La photo est réduite à 2048 px dans le navigateur, envoyée à OpenAI (`store: false`), puis oubliée : elle n'est stockée nulle part.
+- La photo est réduite à 3200 px dans le navigateur (CD : 2048 px) et lue en `detail: original`, ou `high` si le modèle refuse, envoyée à OpenAI (`store: false`), puis oubliée : elle n'est stockée nulle part.
 - Pour chaque titre lu, le serveur cherche 3 candidats TMDb (titre + année, puis sans année, et titre original s'il est écrit sur le boîtier) et indique si l'ID TMDb est déjà dans FILMS, avec les supports des exemplaires existants.
 - Les noms lus sur le boîtier (« de David Cronenberg », « Leslie Howard, Bette Davis ») sont cherchés dans TMDb : un candidat de leur filmographie est remonté et marqué « Confirmé par le casting ». C'est ce qui départage les homonymes et les remakes (Crash, L'Emprise, Dracula…).
-- La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, boîtiers coupés au bord ignorés, mentions « Version longue », « Édition spéciale » reprises dans Édition.
+- La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, mentions « Version longue », « Édition spéciale » reprises dans Édition.
 - À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
 - Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
 - Propriétaire : champ « Propriétaire » d'EXEMPLAIRES (lien vers MEMBRES, créé dans Airtable le 22 déc. 2026). À l'import, la personne connectée est proposée pour tout le lot, et chaque carte peut avoir un autre propriétaire. Le serveur refuse un identifiant absent de MEMBRES. Vide = pas renseigné ; plusieurs membres (à saisir dans Airtable) = exemplaire commun. Les cartes de films affichent « 📀 DVD à Tom ». Code testé localement, à déployer.
@@ -31,7 +31,8 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - Le scénario Make de recommandation lit toute la table FILMS : les séries peuvent donc être proposées. À filtrer plus tard (`{Type}!="Série"`) si ce n'est pas souhaité.
 
 - Photo non lue : l'écran liste chaque photo concernée avec son numéro (son rang dans la sélection) et la cause, et « Relire » les renvoie sans les rechoisir. Chaque relecture compte dans le quota du jour. Un titre que TMDb ne peut pas chercher sort « introuvable » au lieu de faire échouer la photo entière.
-- Limite de réponse de l'IA : 16 000 jetons par photo (réflexion comprise) et 180 s. Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
+- Boîtiers manquants : l'IA compte d'abord les boîtiers visibles, puis décrit ceux qu'elle ne reconnaît pas (place et raison) ; l'écran les liste par photo. Un titre deviné (confiance basse) a sa carte, mais décochée.
+- Limite de réponse de l'IA : 24 000 jetons par photo (réflexion comprise) et 220 s, 80 titres au plus. Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
 
 ## Coûts
 

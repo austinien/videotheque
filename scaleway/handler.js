@@ -1176,11 +1176,11 @@ async function chercherFilm(session, corps) {
 
 const PHOTO_CORPS_MAX = 4_000_000; // ~3 Mo d'image en base64
 const PHOTO_IMAGE_MAX = 3_800_000;
-const OBJETS_MAX = 40; // titres retenus par photo
+const OBJETS_MAX = 80; // titres retenus par photo
 // La réflexion du modèle compte dans cette limite, et chaque boîtier prend une centaine de jetons :
 // avec 4000, une étagère bien remplie était coupée en route et toute la photo était perdue.
-const PHOTO_SORTIE_MAX = 16000;
-const PHOTO_DELAI_MS = 180000; // la fonction Scaleway est limitée à 300 s
+const PHOTO_SORTIE_MAX = 24000;
+const PHOTO_DELAI_MS = 220000; // la fonction Scaleway est limitée à 300 s
 const IMPORT_MAX = 40; // éléments par import
 const TABLE_FILMS = "FILMS";
 const TABLE_EXEMPLAIRES = "EXEMPLAIRES";
@@ -1246,7 +1246,9 @@ async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort,
     console.error("OpenAI", modele, nomSchema, r.status, code);
     // 429 : soit trop de demandes d'un coup (passager), soit plus de crédit (inutile d'insister).
     if (r.status === 429 && /rate_limit/.test(code)) throw new HttpError(503, "OpenAI est saturé, réessaie dans une minute");
-    throw new HttpError(502, r.status === 429 ? "OpenAI : quota ou crédit épuisé" : `OpenAI a refusé la demande (erreur ${r.status})`);
+    const refus = new HttpError(502, r.status === 429 ? "OpenAI : quota ou crédit épuisé" : `OpenAI a refusé la demande (erreur ${r.status})`);
+    refus.statutOpenAI = r.status;
+    throw refus;
   }
   if (data.status === "incomplete") {
     const raison = (data.incomplete_details && data.incomplete_details.reason) || "";
@@ -1269,8 +1271,9 @@ async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort,
 const SCHEMA_PHOTO = {
   type: "object",
   additionalProperties: false,
-  required: ["objets"],
+  required: ["nb_boitiers", "objets", "illisibles"],
   properties: {
+    nb_boitiers: { type: "integer" }, // demandé en premier : compter avant de lire évite d'en sauter
     objets: {
       type: "array",
       items: {
@@ -1292,12 +1295,20 @@ const SCHEMA_PHOTO = {
         },
       },
     },
+    illisibles: { type: "array", items: { type: "string" } },
   },
 };
 
 const CONSIGNE_PHOTO = `Tu reçois la photo d'une partie d'une collection de films physiques (DVD, Blu-ray, UHD), vus de face ou par la tranche.
 Les boîtiers peuvent être debout, couchés en pile, ou à l'envers : lis le texte dans tous les sens.
-Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de haut en bas.
+Ce sont souvent des cartons ou des étagères très remplis, parfois un peu flous ou sombres, avec plusieurs rangées ou piles.
+Méthode : parcours la photo zone par zone (chaque rangée, chaque pile, les bords, le fond du carton), sans en sauter.
+- nb_boitiers : compte d'abord tous les boîtiers visibles, lisibles ou non.
+- objets : ensuite, un élément pour chaque boîtier dont tu lis ou reconnais le titre, de gauche à droite puis de haut en bas.
+  Un titre flou, coupé ou en partie caché compte aussi si les mots visibles, les noms ou le visuel suffisent à reconnaître le film : mets confiance à basse.
+- illisibles : une courte description en français de chaque boîtier visible que tu ne peux pas reconnaître, avec sa place et la raison (ex. « 3e en partant de la gauche, tranche noire, floue »). Sinon []. N'invente jamais un titre.
+Avant de répondre, vérifie que chaque boîtier compté est dans objets ou dans illisibles.
+Champs de chaque objet :
 - titre_lu : le texte du titre tel qu'il est écrit sur le boîtier.
 - titre_probable : le titre du film tel qu'on le chercherait sur TMDb, en français si le boîtier est français. Corrige les fautes de lecture évidentes, n'invente rien.
 - titre_original : seulement s'il est écrit sur le boîtier en plus du titre français (ex. « Amour & Amnésie » + « 50 First Dates »), sinon null.
@@ -1311,7 +1322,7 @@ Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de ha
 - edition : mentions comme « Version longue », « Édition spéciale », « Version non censurée », « 2 DVD », volumes d'une série ; sinon null.
 - steelbook : true seulement pour un boîtier métallique.
 - confiance : haute si le titre est net et sans ambiguïté, basse si tu devines.
-Ignore : les boîtiers coupés au bord de la photo ou à moitié cachés dont tu ne lis pas tout le titre, les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
+Ne prends pas pour des titres : les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
 Plusieurs disques d'un même film (« DVD 1 », « DVD 2 complément », bonus) ne comptent qu'une fois, avec « 2 DVD » dans edition. Ne compte qu'une fois un même boîtier.`;
 
 // ----- TMDb -----
@@ -1559,11 +1570,11 @@ async function analyserPhoto(session, corps) {
   await incrementerCompteur(cle, compteur);
 
   const modele = env("OPENAI_MODELE_VISION", "gpt-6.1-terra");
-  const { resultat, usage } = await openaiJson(
+  const lireAvec = (detail) => openaiJson(
     modele,
     [
       { type: "input_text", text: CONSIGNE_PHOTO },
-      { type: "input_image", image_url: image, detail: "high" },
+      { type: "input_image", image_url: image, detail },
     ],
     "boitiers",
     SCHEMA_PHOTO,
@@ -1571,6 +1582,12 @@ async function analyserPhoto(session, corps) {
     env("OPENAI_EFFORT_VISION"),
     PHOTO_DELAI_MS
   );
+  // « original » garde la netteté de la photo ; « high » la réduit à environ 1800 px, trop peu pour les tranches d'un carton.
+  // Un modèle qui ne connaît pas « original » répond 400 : on relit alors en « high ».
+  const { resultat, usage } = await lireAvec("original").catch((e) => {
+    if (e.statutOpenAI !== 400) throw e;
+    return lireAvec("high");
+  });
   const objets = (Array.isArray(resultat.objets) ? resultat.objets : []).slice(0, OBJETS_MAX);
 
   const elements = (await parLots(objets, 5, async (o) => {
@@ -1640,6 +1657,8 @@ async function analyserPhoto(session, corps) {
     membres: await listeMembres(), // choix du propriétaire
     moi: texteChamp(session.acces.fields["Membre"]) || null, // proposé par défaut
     usage: usage ? { entree: usage.input_tokens, sortie: usage.output_tokens } : null,
+    boitiersVus: Number.isInteger(resultat.nb_boitiers) ? resultat.nb_boitiers : null,
+    illisibles: (Array.isArray(resultat.illisibles) ? resultat.illisibles : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 40).map((x) => x.trim().slice(0, 160)),
     elements,
   };
 }

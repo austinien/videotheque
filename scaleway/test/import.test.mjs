@@ -376,7 +376,7 @@ test("photo : la cause de l'échec est claire (réponse coupée, délai, saturat
   assert.deepEqual(await essai(() => { throw new DOMException("délai", "TimeoutError"); }), [504, "L'IA a mis trop de temps à répondre"]);
   assert.deepEqual(await essai((rep) => rep(429, { error: { code: "rate_limit_exceeded" } })), [503, "OpenAI est saturé, réessaie dans une minute"]);
   assert.deepEqual(await essai((rep) => rep(429, { error: { code: "insufficient_quota" } })), [502, "OpenAI : quota ou crédit épuisé"]);
-  assert.ok(appelsOpenAI.every((a) => a.max_output_tokens === 16000 && a.reasoning === undefined));
+  assert.ok(appelsOpenAI.every((a) => a.max_output_tokens === 24000 && a.reasoning === undefined));
 });
 
 test("photo : une panne TMDb sur un titre ne fait pas perdre les autres", async () => {
@@ -392,4 +392,20 @@ test("photo : une panne TMDb sur un titre ne fait pas perdre les autres", async 
   let fois = 0;
   panneTmdb = (url) => url.searchParams.get("query") === "Heat" && fois++ === 0;
   assert.equal(lire(await appel("analyser-photo", { image: IMAGE })).elements[1].choix, 949);
+});
+
+test("photo : pleine résolution, repli si le modèle la refuse, boîtiers non reconnus signalés", async () => {
+  Object.assign(reponseVision, { nb_boitiers: 6, illisibles: ["3e en partant de la gauche, floue", " "] });
+  const detail = (a) => a.input[0].content[1].detail;
+  const r = lire(await appel("analyser-photo", { image: IMAGE }));
+  assert.equal(r.boitiersVus, 6);
+  assert.deepEqual(r.illisibles, ["3e en partant de la gauche, floue"]);
+  panneOpenAI = (rep) => {
+    if (detail(appelsOpenAI.at(-1)) === "original") return rep(400, { error: { code: "invalid_value" } });
+    panneOpenAI = null;
+    return rep(200, { status: "completed", output: [{ content: [{ type: "output_text", text: JSON.stringify(reponseVision) }] }] });
+  };
+  assert.equal((await appel("analyser-photo", { image: IMAGE })).statusCode, 200);
+  assert.deepEqual(appelsOpenAI.map(detail), ["original", "original", "high"]);
+  assert.equal(Object.values(tables.COMPTEURS)[0].Nombre, 2); // le repli ne compte pas une photo de plus
 });
