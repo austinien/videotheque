@@ -12,6 +12,7 @@
 //   OPENAI_MODELE_VISION  modèle qui lit les photos, défaut gpt-6.1-terra
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 //   OPENAI_MODELE_RECO    modèle des recommandations, défaut = OPENAI_MODELE_TEXTE
+//   OPENAI_EFFORT_RECO    réflexion de l'IA avant de recommander : none, low, medium… défaut low (medium est bien plus lent)
 //   RECO_MOTEUR         « make » pour revenir à l'ancien scénario Make (défaut : la fonction elle-même)
 //   STOCKAGE            « neon » pour lire et écrire les films dans Neon (défaut : Airtable). Voir docs/neon.md
 // Secrets :
@@ -832,6 +833,7 @@ async function recommanderInterne(session, demande) {
   const prenom = texteChamp(session.acces.fields[F.prenom]);
   const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
   // Catalogue et genres gardés 5 min en cache (vidé par un import) ; les avis sont toujours relus.
+  const debut = Date.now();
   const [films, genres, avis] = await Promise.all([
     enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue())),
     enCache("films:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"])),
@@ -863,28 +865,50 @@ async function recommanderInterne(session, demande) {
         x[FF.noteImdb] != null ? `IMDb ${x[FF.noteImdb]}/10` : "",
         x[FF.noteTmdb] != null ? `TMDb ${x[FF.noteTmdb]}/10` : "",
         tronquer(x[FF.resumeIa], 320),
-        `${prenom} : ${ligneAvis(avisParFilm.get(f.id))}`,
       ].filter(Boolean).join(" | ");
     })
     .join("\n");
 
-  const consigne = `Tu es l'assistant de recommandation de notre vidéothèque familiale. Tu parles à ${prenom} et tu le tutoies.
+  // Seulement les films qui ont un avis de ce membre ; tous les autres sont « non vus ».
+  const avisConnus = candidats
+    .filter((f) => avisParFilm.has(f.id))
+    .map((f) => `${f.id} | ${f.fields[FF.titre]} | ${ligneAvis(avisParFilm.get(f.id))}`)
+    .join("\n");
 
-DEMANDE : ${demande}
-${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des films de ce genre.\n` : ""}${exclus.size ? `Genres à éviter : ${[...exclus].join(", ")}.\n` : ""}
+  // Ordre voulu : d'abord ce qui ne change pas d'une demande à l'autre (règles, catalogue), puis la personne et sa demande.
+  // OpenAI garde ainsi le début du texte en mémoire : une deuxième demande est plus rapide et moins chère.
+  const consigne = `Tu es l'assistant de recommandation d'une vidéothèque familiale. À la fin de ce message, tu trouveras la personne à qui tu parles, ses avis et sa demande. Tu la tutoies.
+
 Règles :
 - Choisis jusqu'à ${RECO_FILMS_MAX} films UNIQUEMENT dans la liste ci-dessous, du plus pertinent au moins pertinent, en renvoyant leur identifiant (rec…) exact. Les 3 premiers sont affichés d'abord, les suivants sur « Afficher plus » : ne mets que des films qui correspondent vraiment, même s'il y en a moins.
 - Respecte d'abord la demande : genre, ambiance, durée, intensité. Un film qui ne correspond pas au genre demandé est un mauvais choix : mieux vaut en proposer moins.
-- Par défaut, privilégie les films que ${prenom} n'a pas vus (« non vu » = aucun avis enregistré). Un film déjà vu reste possible s'il veut le revoir ou si la demande le justifie.
+- Par défaut, privilégie les films que la personne n'a pas vus (absent de ses avis = non vu). Un film déjà vu reste possible si elle veut le revoir ou si la demande le justifie.
 - Sers-toi des notes et commentaires pour comprendre ses goûts, sans citer les noms de champs.
-- raison : une ou deux phrases en français, sans Markdown ni emoji, qui disent concrètement pourquoi CE film répond à CETTE demande. Le résumé de l'histoire est déjà affiché à côté : ne le répète pas, ni le titre, l'année ou la durée. Appuie-toi sur un élément précis (une situation, un personnage, le ton, une scène, le lien avec un film que ${prenom} a aimé ou noté). Interdit : les formules creuses qui iraient à n'importe quel film (« drame inspirant », « récit engagé et émouvant », « lutte marquante », « choix spectaculaire », « captivant », « intense », « incontournable »). Ne recopie pas les tags.
+- raison : une ou deux phrases en français, sans Markdown ni emoji, qui disent concrètement pourquoi CE film répond à CETTE demande. Le résumé de l'histoire est déjà affiché à côté : ne le répète pas, ni le titre, l'année ou la durée. Appuie-toi sur un élément précis (une situation, un personnage, le ton, une scène, le lien avec un film que la personne a aimé ou noté). Interdit : les formules creuses qui iraient à n'importe quel film (« drame inspirant », « récit engagé et émouvant », « lutte marquante », « choix spectaculaire », « captivant », « intense », « incontournable »). Ne recopie pas les tags.
 - intro : une phrase courte qui n'annonce pas de nombre de films, ou "" si rien à ajouter. Si aucun film ne convient vraiment, laisse choix vide et explique-le dans intro.
 - N'invente aucune information.
 
-FILMS DISPONIBLES (identifiant | titre | durée | genres | ambiance | note | résumé | avis de ${prenom}) :
-${catalogue}`;
+FILMS DISPONIBLES (identifiant | titre | durée | genres | ambiance | note | résumé) :
+${catalogue}
 
-  const { resultat } = await openaiJson(env("OPENAI_MODELE_RECO", env("OPENAI_MODELE_TEXTE", "gpt-6-luna")), [{ type: "input_text", text: consigne }], "recommandation", SCHEMA_RECO, 2000);
+PERSONNE : ${prenom}
+
+AVIS DE ${prenom} (identifiant | titre | avis). Tout film absent de cette liste est non vu :
+${avisConnus || "aucun avis pour l'instant"}
+
+DEMANDE DE ${prenom} : ${demande}
+${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des films de ce genre.\n` : ""}${exclus.size ? `Genres à éviter : ${[...exclus].join(", ")}.\n` : ""}`;
+
+  const avantIa = Date.now();
+  const { resultat, usage } = await openaiJson(
+    env("OPENAI_MODELE_RECO", env("OPENAI_MODELE_TEXTE", "gpt-6-luna")),
+    [{ type: "input_text", text: consigne }],
+    "recommandation",
+    SCHEMA_RECO,
+    4000, // la réflexion du modèle compte dans cette limite
+    env("OPENAI_EFFORT_RECO", "low")
+  );
+  const apresIa = Date.now();
 
   const parId = new Map(candidats.map((f) => [f.id, f]));
   const choix = [];
@@ -914,6 +938,13 @@ ${catalogue}`;
   const noms = (liste) => liste.map((x) => (ID_REC.test(x) ? nomPersonne.get(x) : x)).filter(Boolean);
 
   const [famille, proprietaires] = await Promise.all([avisFamilleDe(avis, choix.map((c) => c.id), membreId), proprietairesDe(details)]);
+
+  // Journal Scaleway : où part le temps (jamais la demande ni les avis).
+  const u = usage || {};
+  console.log(
+    `Reco : lecture ${avantIa - debut} ms, IA ${apresIa - avantIa} ms, cartes ${Date.now() - apresIa} ms, ${candidats.length} films, ` +
+    `jetons ${u.input_tokens ?? "?"} dont ${(u.input_tokens_details || {}).cached_tokens ?? 0} en cache, sortie ${u.output_tokens ?? "?"} dont ${(u.output_tokens_details || {}).reasoning_tokens ?? 0} de réflexion`
+  );
 
   return {
     intro: typeof resultat.intro === "string" ? resultat.intro : "",
@@ -1162,7 +1193,8 @@ function exigerAdmin(session) {
 }
 
 // ----- OpenAI (API Responses, sortie JSON contrainte par un schéma) -----
-async function openaiJson(modele, contenu, nomSchema, schema, maxSortie) {
+// effort : durée de réflexion du modèle. Sans ce réglage, GPT-6 prend « medium », plus lent. Ignoré par les modèles sans réflexion.
+async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort) {
   if (!env("OPENAI_API_KEY")) throw new HttpError(503, "OpenAI non configuré");
   const r = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
@@ -1172,6 +1204,7 @@ async function openaiJson(modele, contenu, nomSchema, schema, maxSortie) {
       input: [{ role: "user", content: contenu }],
       text: { format: { type: "json_schema", name: nomSchema, schema, strict: true } },
       max_output_tokens: maxSortie,
+      ...(effort && /^(gpt-[5-9]|o\d)/.test(modele) ? { reasoning: { effort } } : {}),
       store: false,
     }),
     signal: AbortSignal.timeout(90000),

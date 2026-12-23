@@ -34,3 +34,17 @@ Le scénario Make **n'est pas modifié** et reste disponible : variable `RECO_MO
 Retour arrière : `RECO_MOTEUR=make`, ou redéployer la sauvegarde.
 
 Coût : environ 86 lignes de catalogue par demande, soit quelques milliers de jetons d'entrée ; les quotas `RECO_QUOTA_JOUR` / `RECO_QUOTA_TOTAL` s'appliquent toujours.
+
+## Vitesse (23 déc. 2026)
+
+Constat de Thomas, app sur Neon : une trentaine de secondes par demande avec 372 films. La lecture des données n'est plus en cause ; le temps part surtout dans l'appel à OpenAI. Deux raisons lues dans le code et la [documentation OpenAI](https://developers.openai.com/api/docs/guides/reasoning) :
+
+- aucun effort de réflexion n'était demandé : GPT-6 Luna prend alors `medium` ;
+- tout le catalogue (plus de 100 000 caractères) était relu à chaque demande, car il était placé après la demande et contenait les avis.
+
+Corrections (**code testé localement, gain à mesurer en réel**) :
+
+- `OPENAI_EFFORT_RECO`, défaut `low`. Remettre `medium` si les choix sont moins bons ; `none` va plus vite encore ;
+- règles et catalogue au début, puis personne, avis et demande : OpenAI garde le début en mémoire 30 min ;
+- le catalogue et les règles de choix sont les mêmes : aucun film ni résumé n'est retiré ;
+- une ligne « Reco : lecture … ms, IA … ms » dans les journaux Scaleway, sans la demande ni les avis.
