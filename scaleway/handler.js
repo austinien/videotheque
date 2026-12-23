@@ -10,6 +10,7 @@
 //   RECO_QUOTA_TOTAL    recommandations par jour pour toute la famille, défaut 60
 //   PHOTOS_QUOTA_JOUR   photos analysées par jour (toute la famille), défaut 30
 //   OPENAI_MODELE_VISION  modèle qui lit les photos, défaut gpt-6.1-terra
+//   OPENAI_EFFORT_VISION  réflexion de l'IA pour lire une photo : low, medium… (défaut : réglage du modèle)
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 //   OPENAI_MODELE_RECO    modèle des recommandations, défaut = OPENAI_MODELE_TEXTE
 //   OPENAI_EFFORT_RECO    réflexion de l'IA avant de recommander : none, low, medium… défaut low (medium est bien plus lent)
@@ -1175,7 +1176,11 @@ async function chercherFilm(session, corps) {
 
 const PHOTO_CORPS_MAX = 4_000_000; // ~3 Mo d'image en base64
 const PHOTO_IMAGE_MAX = 3_800_000;
-const OBJETS_MAX = 40; // titres retenus par photo
+const OBJETS_MAX = 80; // titres retenus par photo
+// La réflexion du modèle compte dans cette limite, et chaque boîtier prend une centaine de jetons :
+// avec 4000, une étagère bien remplie était coupée en route et toute la photo était perdue.
+const PHOTO_SORTIE_MAX = 24000;
+const PHOTO_DELAI_MS = 220000; // la fonction Scaleway est limitée à 300 s
 const IMPORT_MAX = 40; // éléments par import
 const TABLE_FILMS = "FILMS";
 const TABLE_EXEMPLAIRES = "EXEMPLAIRES";
@@ -1210,26 +1215,46 @@ function exigerAdmin(session) {
 
 // ----- OpenAI (API Responses, sortie JSON contrainte par un schéma) -----
 // effort : durée de réflexion du modèle. Sans ce réglage, GPT-6 prend « medium », plus lent. Ignoré par les modèles sans réflexion.
-async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort) {
+async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort, delaiMs = 90000) {
   if (!env("OPENAI_API_KEY")) throw new HttpError(503, "OpenAI non configuré");
-  const r = await fetch("https://api.openai.com/v1/responses", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${env("OPENAI_API_KEY")}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: modele,
-      input: [{ role: "user", content: contenu }],
-      text: { format: { type: "json_schema", name: nomSchema, schema, strict: true } },
-      max_output_tokens: maxSortie,
-      ...(effort && /^(gpt-[5-9]|o\d)/.test(modele) ? { reasoning: { effort } } : {}),
-      store: false,
-    }),
-    signal: AbortSignal.timeout(90000),
-  });
-  if (!r.ok) {
-    console.error("OpenAI", modele, r.status);
-    throw new HttpError(502, r.status === 429 ? "OpenAI : quota ou crédit épuisé" : "OpenAI n'a pas répondu");
+  let r, data;
+  try {
+    r = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${env("OPENAI_API_KEY")}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modele,
+        input: [{ role: "user", content: contenu }],
+        text: { format: { type: "json_schema", name: nomSchema, schema, strict: true } },
+        max_output_tokens: maxSortie,
+        ...(effort && /^(gpt-[5-9]|o\d)/.test(modele) ? { reasoning: { effort } } : {}),
+        store: false,
+      }),
+      signal: AbortSignal.timeout(delaiMs),
+    });
+    data = await r.json().catch((e) => {
+      if (e.name === "TimeoutError" || e.name === "AbortError") throw e;
+      return {};
+    });
+  } catch (e) {
+    console.error("OpenAI", modele, nomSchema, e.name);
+    if (e.name === "TimeoutError" || e.name === "AbortError") throw new HttpError(504, "L'IA a mis trop de temps à répondre");
+    throw new HttpError(502, "OpenAI est injoignable");
   }
-  const data = await r.json();
+  if (!r.ok) {
+    const code = (data.error && (data.error.code || data.error.type)) || "";
+    console.error("OpenAI", modele, nomSchema, r.status, code);
+    // 429 : soit trop de demandes d'un coup (passager), soit plus de crédit (inutile d'insister).
+    if (r.status === 429 && /rate_limit/.test(code)) throw new HttpError(503, "OpenAI est saturé, réessaie dans une minute");
+    const refus = new HttpError(502, r.status === 429 ? "OpenAI : quota ou crédit épuisé" : `OpenAI a refusé la demande (erreur ${r.status})`);
+    refus.statutOpenAI = r.status;
+    throw refus;
+  }
+  if (data.status === "incomplete") {
+    const raison = (data.incomplete_details && data.incomplete_details.reason) || "";
+    console.error("OpenAI : réponse incomplète", nomSchema, raison, data.usage && data.usage.output_tokens);
+    throw new HttpError(502, raison === "content_filter" ? "OpenAI a refusé de traiter ce contenu" : "La réponse de l'IA était trop longue et a été coupée");
+  }
   const texte = (data.output || [])
     .flatMap((o) => o.content || [])
     .filter((c) => c.type === "output_text")
@@ -1238,7 +1263,7 @@ async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort)
   try {
     return { resultat: JSON.parse(texte), usage: data.usage || null };
   } catch {
-    console.error("OpenAI : réponse non JSON", data.status);
+    console.error("OpenAI : réponse non JSON", nomSchema, data.status);
     throw new HttpError(502, "Réponse illisible d'OpenAI");
   }
 }
@@ -1246,8 +1271,9 @@ async function openaiJson(modele, contenu, nomSchema, schema, maxSortie, effort)
 const SCHEMA_PHOTO = {
   type: "object",
   additionalProperties: false,
-  required: ["objets"],
+  required: ["nb_boitiers", "objets", "illisibles"],
   properties: {
+    nb_boitiers: { type: "integer" }, // demandé en premier : compter avant de lire évite d'en sauter
     objets: {
       type: "array",
       items: {
@@ -1269,12 +1295,20 @@ const SCHEMA_PHOTO = {
         },
       },
     },
+    illisibles: { type: "array", items: { type: "string" } },
   },
 };
 
 const CONSIGNE_PHOTO = `Tu reçois la photo d'une partie d'une collection de films physiques (DVD, Blu-ray, UHD), vus de face ou par la tranche.
 Les boîtiers peuvent être debout, couchés en pile, ou à l'envers : lis le texte dans tous les sens.
-Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de haut en bas.
+Ce sont souvent des cartons ou des étagères très remplis, parfois un peu flous ou sombres, avec plusieurs rangées ou piles.
+Méthode : parcours la photo zone par zone (chaque rangée, chaque pile, les bords, le fond du carton), sans en sauter.
+- nb_boitiers : compte d'abord tous les boîtiers visibles, lisibles ou non.
+- objets : ensuite, un élément pour chaque boîtier dont tu lis ou reconnais le titre, de gauche à droite puis de haut en bas.
+  Un titre flou, coupé ou en partie caché compte aussi si les mots visibles, les noms ou le visuel suffisent à reconnaître le film : mets confiance à basse.
+- illisibles : une courte description en français de chaque boîtier visible que tu ne peux pas reconnaître, avec sa place et la raison (ex. « 3e en partant de la gauche, tranche noire, floue »). Sinon []. N'invente jamais un titre.
+Avant de répondre, vérifie que chaque boîtier compté est dans objets ou dans illisibles.
+Champs de chaque objet :
 - titre_lu : le texte du titre tel qu'il est écrit sur le boîtier.
 - titre_probable : le titre du film tel qu'on le chercherait sur TMDb, en français si le boîtier est français. Corrige les fautes de lecture évidentes, n'invente rien.
 - titre_original : seulement s'il est écrit sur le boîtier en plus du titre français (ex. « Amour & Amnésie » + « 50 First Dates »), sinon null.
@@ -1288,7 +1322,7 @@ Liste chaque boîtier dont tu peux lire le titre, de gauche à droite puis de ha
 - edition : mentions comme « Version longue », « Édition spéciale », « Version non censurée », « 2 DVD », volumes d'une série ; sinon null.
 - steelbook : true seulement pour un boîtier métallique.
 - confiance : haute si le titre est net et sans ambiguïté, basse si tu devines.
-Ignore : les boîtiers coupés au bord de la photo ou à moitié cachés dont tu ne lis pas tout le titre, les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
+Ne prends pas pour des titres : les noms d'éditeurs et de collections (Studio Canal, TF1 Vidéo, Universal, Movie Power, Serial Polar, Les Grands Classiques de l'Horreur…), les codes et numéros.
 Plusieurs disques d'un même film (« DVD 1 », « DVD 2 complément », bonus) ne comptent qu'une fois, avec « 2 DVD » dans edition. Ne compte qu'une fois un même boîtier.`;
 
 // ----- TMDb -----
@@ -1296,10 +1330,17 @@ async function tmdb(chemin, params = {}) {
   if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré (TMDb)");
   const url = new URL(`https://api.themoviedb.org/3/${chemin}`);
   for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
-  const r = await fetch(url, {
+  const demander = () => fetch(url, {
     headers: { Authorization: `Bearer ${env("TMDB_TOKEN")}`, Accept: "application/json" },
     signal: AbortSignal.timeout(8000),
   });
+  // Panne passagère (coupure, limite d'appels, erreur 5xx) : une seule reprise après une courte pause.
+  let r = await demander().catch(() => null);
+  if (!r || r.status === 429 || r.status >= 500) {
+    await new Promise((ok) => setTimeout(ok, 700));
+    r = await demander().catch(() => null);
+  }
+  if (!r) throw new HttpError(502, "TMDb est injoignable");
   if (r.status === 404) return null;
   if (!r.ok) {
     console.error("TMDb", chemin.split("?")[0], r.status);
@@ -1529,16 +1570,24 @@ async function analyserPhoto(session, corps) {
   await incrementerCompteur(cle, compteur);
 
   const modele = env("OPENAI_MODELE_VISION", "gpt-6.1-terra");
-  const { resultat, usage } = await openaiJson(
+  const lireAvec = (detail) => openaiJson(
     modele,
     [
       { type: "input_text", text: CONSIGNE_PHOTO },
-      { type: "input_image", image_url: image, detail: "high" },
+      { type: "input_image", image_url: image, detail },
     ],
     "boitiers",
     SCHEMA_PHOTO,
-    4000
+    PHOTO_SORTIE_MAX,
+    env("OPENAI_EFFORT_VISION"),
+    PHOTO_DELAI_MS
   );
+  // « original » garde la netteté de la photo ; « high » la réduit à environ 1800 px, trop peu pour les tranches d'un carton.
+  // Un modèle qui ne connaît pas « original » répond 400 : on relit alors en « high ».
+  const { resultat, usage } = await lireAvec("original").catch((e) => {
+    if (e.statutOpenAI !== 400) throw e;
+    return lireAvec("high");
+  });
   const objets = (Array.isArray(resultat.objets) ? resultat.objets : []).slice(0, OBJETS_MAX);
 
   const elements = (await parLots(objets, 5, async (o) => {
@@ -1558,26 +1607,32 @@ async function analyserPhoto(session, corps) {
       confianceLecture: o.confiance,
       candidats: [],
     };
-    if (o.type === "coffret" && titre) {
-      const parts = await filmsDuCoffret(titre);
-      if (parts.length)
-        return parts.map(({ saga, film: f }) => ({
-          ...base,
-          titreProbable: f.title,
-          type: "film",
-          media: "film",
-          coffret: base.coffret || base.titreLu,
-          saga,
-          candidats: [{
-            tmdbId: f.id, titre: f.title, titreOriginal: f.original_title, annee: anneeDe(f.release_date),
-            affiche: afficheUrl(f.poster_path), score: 1, similarite: 1, personneConfirmee: false,
-          }],
-        }));
+    try {
+      if (o.type === "coffret" && titre) {
+        const parts = await filmsDuCoffret(titre);
+        if (parts.length)
+          return parts.map(({ saga, film: f }) => ({
+            ...base,
+            titreProbable: f.title,
+            type: "film",
+            media: "film",
+            coffret: base.coffret || base.titreLu,
+            saga,
+            candidats: [{
+              tmdbId: f.id, titre: f.title, titreOriginal: f.original_title, annee: anneeDe(f.release_date),
+              affiche: afficheUrl(f.poster_path), score: 1, similarite: 1, personneConfirmee: false,
+            }],
+          }));
+      }
+      if (!MEDIAS.includes(o.type) || !titre) return base;
+      base.media = o.type;
+      base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes, media: o.type });
+      return base;
+    } catch (e) {
+      // Un titre que TMDb n'a pas pu chercher ne doit pas faire perdre toute la photo : sa carte sort « introuvable ».
+      console.error("TMDb : titre non cherché", e.message);
+      return { ...base, ...(MEDIAS.includes(o.type) ? { media: o.type } : {}), candidats: [], rechercheEchouee: true };
     }
-    if (!MEDIAS.includes(o.type) || !titre) return base;
-    base.media = o.type;
-    base.candidats = await candidatsTmdb(titre, annee, { titreOriginal: base.titreOriginal, personnes: base.personnes, media: o.type });
-    return base;
   })).flat();
 
   const existants = await existantsParTmdb(elements.flatMap((e) => e.candidats.map((c) => ({ media: e.media, id: c.tmdbId }))));
@@ -1602,6 +1657,8 @@ async function analyserPhoto(session, corps) {
     membres: await listeMembres(), // choix du propriétaire
     moi: texteChamp(session.acces.fields["Membre"]) || null, // proposé par défaut
     usage: usage ? { entree: usage.input_tokens, sortie: usage.output_tokens } : null,
+    boitiersVus: Number.isInteger(resultat.nb_boitiers) ? resultat.nb_boitiers : null,
+    illisibles: (Array.isArray(resultat.illisibles) ? resultat.illisibles : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 40).map((x) => x.trim().slice(0, 160)),
     elements,
   };
 }
@@ -2321,7 +2378,9 @@ async function analyserPhotoCd(session, corps) {
     ],
     "disques",
     SCHEMA_PHOTO_CD,
-    3000
+    PHOTO_SORTIE_MAX,
+    env("OPENAI_EFFORT_VISION"),
+    PHOTO_DELAI_MS
   );
   const texte = (v) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 120) : null);
   const disques = (Array.isArray(resultat.disques) ? resultat.disques : [])

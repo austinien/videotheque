@@ -42,7 +42,7 @@ function rechercheTmdb(q, annee) {
 }
 
 // ---------- Faux Airtable ----------
-let tables, appelsOpenAI, reponseVision, reponseTags;
+let tables, appelsOpenAI, reponseVision, reponseTags, panneOpenAI, panneTmdb;
 function evaluer(formule, id, f) {
   if (!formule) return true;
   const lit = (s) => JSON.parse(s);
@@ -66,11 +66,13 @@ globalThis.fetch = async (input, opts = {}) => {
     assert.equal(opts.headers.Authorization, "Bearer sk-test-secret");
     const corps = JSON.parse(opts.body);
     appelsOpenAI.push(corps);
+    if (panneOpenAI) return panneOpenAI(rep);
     const res = corps.text.format.name === "boitiers" ? reponseVision : reponseTags;
     return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(res) }] }], usage: { input_tokens: 1500, output_tokens: 300 } });
   }
   if (url.hostname === "api.themoviedb.org") {
     assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
+    if (panneTmdb && panneTmdb(url)) return rep(500, {});
     if (url.pathname === "/3/search/collection")
       return rep(200, { results: url.searchParams.get("query") === "kenshin" ? [{ id: 9001, name: "Kenshin - Saga" }] : [] });
     if (url.pathname === "/3/collection/9001")
@@ -133,6 +135,7 @@ globalThis.fetch = async (input, opts = {}) => {
 beforeEach(async () => {
   _interne.viderCache();
   appelsOpenAI = [];
+  panneOpenAI = panneTmdb = null;
   TOM = nouvelId(); JULIEN = nouvelId(); ALIEN = nouvelId(); EX_ALIEN = nouvelId();
   tables = {
     ACCES: {
@@ -356,4 +359,53 @@ test("propriétaire : membres proposés à l'analyse, enregistré sur l'exemplai
   for (const proprietaire of ["recInconnu0000001", "Julien", { x: 1 }])
     assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "Blu-ray", proprietaire }] })).statusCode, 400);
   assert.equal(nbEx(), avant);
+});
+
+test("photo : la cause de l'échec est claire (réponse coupée, délai, saturation, crédit)", async () => {
+  const essai = async (panne) => {
+    tables.COMPTEURS = {};
+    _interne.viderCache();
+    panneOpenAI = panne;
+    const r = await appel("analyser-photo", { image: IMAGE });
+    return [r.statusCode, lire(r).erreur];
+  };
+  assert.deepEqual(
+    await essai((rep) => rep(200, { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [{ content: [{ type: "output_text", text: '{"objets":[{"titre_lu":"AL' }] }] })),
+    [502, "La réponse de l'IA était trop longue et a été coupée"]
+  );
+  assert.deepEqual(await essai(() => { throw new DOMException("délai", "TimeoutError"); }), [504, "L'IA a mis trop de temps à répondre"]);
+  assert.deepEqual(await essai((rep) => rep(429, { error: { code: "rate_limit_exceeded" } })), [503, "OpenAI est saturé, réessaie dans une minute"]);
+  assert.deepEqual(await essai((rep) => rep(429, { error: { code: "insufficient_quota" } })), [502, "OpenAI : quota ou crédit épuisé"]);
+  assert.ok(appelsOpenAI.every((a) => a.max_output_tokens === 24000 && a.reasoning === undefined));
+});
+
+test("photo : une panne TMDb sur un titre ne fait pas perdre les autres", async () => {
+  panneTmdb = (url) => url.searchParams.get("query") === "Heat";
+  const r = await appel("analyser-photo", { image: IMAGE });
+  assert.equal(r.statusCode, 200, r.body);
+  const [alien, heat, inter] = lire(r).elements;
+  assert.equal(alien.choix, 348);
+  assert.equal(inter.choix, 157336);
+  assert.equal(heat.statut, "introuvable");
+  assert.equal(heat.rechercheEchouee, true);
+  // panne passagère : la reprise suffit
+  let fois = 0;
+  panneTmdb = (url) => url.searchParams.get("query") === "Heat" && fois++ === 0;
+  assert.equal(lire(await appel("analyser-photo", { image: IMAGE })).elements[1].choix, 949);
+});
+
+test("photo : pleine résolution, repli si le modèle la refuse, boîtiers non reconnus signalés", async () => {
+  Object.assign(reponseVision, { nb_boitiers: 6, illisibles: ["3e en partant de la gauche, floue", " "] });
+  const detail = (a) => a.input[0].content[1].detail;
+  const r = lire(await appel("analyser-photo", { image: IMAGE }));
+  assert.equal(r.boitiersVus, 6);
+  assert.deepEqual(r.illisibles, ["3e en partant de la gauche, floue"]);
+  panneOpenAI = (rep) => {
+    if (detail(appelsOpenAI.at(-1)) === "original") return rep(400, { error: { code: "invalid_value" } });
+    panneOpenAI = null;
+    return rep(200, { status: "completed", output: [{ content: [{ type: "output_text", text: JSON.stringify(reponseVision) }] }] });
+  };
+  assert.equal((await appel("analyser-photo", { image: IMAGE })).statusCode, 200);
+  assert.deepEqual(appelsOpenAI.map(detail), ["original", "original", "high"]);
+  assert.equal(Object.values(tables.COMPTEURS)[0].Nombre, 2); // le repli ne compte pas une photo de plus
 });
