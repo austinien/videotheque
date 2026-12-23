@@ -13,7 +13,9 @@
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 //   OPENAI_MODELE_RECO    modèle des recommandations, défaut = OPENAI_MODELE_TEXTE
 //   RECO_MOTEUR         « make » pour revenir à l'ancien scénario Make (défaut : la fonction elle-même)
+//   STOCKAGE            « neon » pour lire et écrire les films dans Neon (défaut : Airtable). Voir docs/neon.md
 // Secrets :
+//   NEON_DATABASE_URL   adresse de connexion Neon (postgresql://…), utilisée par la copie et par STOCKAGE=neon
 //   SESSION_SECRET      >= 32 caractères aléatoires (signature des jetons)
 //   AIRTABLE_TOKEN      jeton personnel Airtable limité à la base
 //   MAKE_RECOMMANDATION_URL  (seulement si RECO_MOTEUR=make ou sans OPENAI_API_KEY)
@@ -90,7 +92,8 @@ async function handle(event) {
 
     // ----- Routes protégées : le membre vient TOUJOURS de la session -----
     const session = await verifierSession(headers["authorization"]);
-    if (route === "session" && methode === "GET") return json(200, { membre: profilPublic(session.acces) });
+    if (route === "session" && methode === "GET") return json(200, { membre: { ...profilPublic(session.acces), ...(copieNeonPossible(session) ? { copieNeon: true } : {}) } });
+    if (route === "copier-vers-neon" && methode === "POST") return json(200, await copierVersNeon(session, lireCorps(event)));
     if (route === "deconnexion" && methode === "POST") return json(200, await deconnexion(session, lireCorps(event)));
     if (route === "recommandation" && methode === "POST") {
       const reco = await recommander(session, lireCorps(event));
@@ -123,7 +126,7 @@ async function handle(event) {
 }
 
 function verifierConfiguration() {
-  const manquants = ["ALLOWED_ORIGIN", "AIRTABLE_BASE_ID", "AIRTABLE_TOKEN", "SESSION_SECRET"].filter((k) => !env(k));
+  const manquants = ["ALLOWED_ORIGIN", "AIRTABLE_BASE_ID", "AIRTABLE_TOKEN", "SESSION_SECRET", ...(surNeon() ? ["NEON_DATABASE_URL"] : [])].filter((k) => !env(k));
   if (manquants.length) {
     console.error("Configuration incomplète :", manquants.join(", "));
     throw new HttpError(500, "Passerelle mal configurée");
@@ -166,6 +169,10 @@ function lireCorps(event, max = 4096) {
 // `base` : base des films par défaut ; la CDthèque a sa propre base (AIRTABLE_BASE_MUSIQUE).
 let appelsAirtable = 0; // compteur pour les tests et les journaux
 async function airtable(method, chemin, corps, base = env("AIRTABLE_BASE_ID")) {
+  if (surNeon()) {
+    const [table, id] = chemin.split("?")[0].split("/").map(decodeURIComponent);
+    if (NEON_TABLES[table] || table === TABLE_GENRES) return commeAirtable(method, table, id, new URLSearchParams(chemin.split("?")[1] || ""), corps);
+  }
   appelsAirtable++;
   const url = `https://api.airtable.com/v0/${encodeURIComponent(base)}/${chemin}`;
   const r = await fetch(url, {
@@ -180,6 +187,297 @@ async function airtable(method, chemin, corps, base = env("AIRTABLE_BASE_ID")) {
     throw new Error("Airtable " + r.status);
   }
   return r.json();
+}
+
+// ---------- Neon (Postgres) ----------
+// Avec STOCKAGE=neon, les tables de films vivent dans Neon. La CDthèque reste dans sa base Airtable.
+// Le reste du code ne change pas : commeAirtable() répond dans le format d'Airtable
+// (mêmes noms de champs, liens en listes d'identifiants, champs vides absents).
+// Les identifiants « rec… » d'Airtable sont conservés par la copie ; les nouveaux commencent par « recNEON ».
+const surNeon = () => env("STOCKAGE") === "neon";
+
+// Champs par table : type SQL, et `forme` quand Airtable utilise une liste pour une valeur unique.
+const NEON_TABLES = {
+  MEMBRES: { "Prénom": { sql: "text" } },
+  FILMS: {
+    "Titre": { sql: "text" }, "Titre original": { sql: "text" }, "Année": { sql: "integer" },
+    "Affiche": { sql: "text", forme: "image" }, "Synopsis": { sql: "text" }, "Durée": { sql: "integer" },
+    "Genres": { sql: "text[]" }, "Réalisateurs": { sql: "text" }, "Acteurs principaux": { sql: "text" },
+    "Note Metacritic /100": { sql: "numeric" }, "Note TMDb /10": { sql: "numeric" }, "Note IMDb /10": { sql: "numeric" },
+    "À voir en priorité": { sql: "boolean" }, "Tags / ambiance": { sql: "text[]" }, "ID TMDb": { sql: "integer" },
+    "ID IMDb": { sql: "text" }, "Résumé IA": { sql: "text" }, "À vérifier": { sql: "boolean" }, "À enrichir": { sql: "boolean" },
+    "Type": { sql: "text" }, "Notes MAJ le": { sql: "date" },
+    "EXEMPLAIRES": { calcul: `(select jsonb_agg(e.id order by e."Créé le", e.id) from "EXEMPLAIRES" e where e."Film" = t.id)` },
+  },
+  EXEMPLAIRES: {
+    "Exemplaire": { sql: "text" }, "Film": { sql: `text references "FILMS"(id) on delete cascade`, forme: "lien" },
+    "Support": { sql: "text" }, "Édition": { sql: "text" }, "Coffret": { sql: "text" }, "Steelbook": { sql: "boolean" },
+    "Zone": { sql: "text" }, "Emplacement": { sql: "text" }, "Date d'achat": { sql: "date" }, "Prix d'achat": { sql: "numeric" },
+    "État": { sql: "text" }, "Prêté à": { sql: "text" }, "Notes": { sql: "text" }, "Propriétaire": { sql: "text[]" },
+  },
+  AVIS: {
+    "Membre": { sql: `text references "MEMBRES"(id) on delete cascade`, forme: "lien" },
+    "Film": { sql: `text references "FILMS"(id) on delete cascade`, forme: "lien" },
+    "Vu": { sql: "boolean" }, "Note personnelle /10": { sql: "numeric" }, "Date de dernier visionnage": { sql: "date" },
+    "À voir en priorité": { sql: "boolean" }, "À revoir": { sql: "boolean" }, "Commentaire": { sql: "text" },
+  },
+  ACCES: {
+    "Identifiant": { sql: "text" }, "Membre": { sql: `text references "MEMBRES"(id) on delete cascade`, forme: "lien" },
+    "Actif": { sql: "boolean" }, "Admin": { sql: "boolean" }, "Email Google": { sql: "text" }, "Google sub": { sql: "text" },
+    "Version session": { sql: "integer" },
+    "Prénom": { calcul: `(select jsonb_build_array(m."Prénom") from "MEMBRES" m where m.id = t."Membre")` },
+  },
+  COMPTEURS: { "Clé": { sql: "text" }, "Nombre": { sql: "integer" }, "Début": { sql: "timestamptz" } },
+};
+// Noms venus de NEON_TABLES uniquement (jamais d'une requête) ; les valeurs passent toujours en paramètres.
+const nomSql = (n) => `"${n.replace(/"/g, '""')}"`;
+const texteSql = (v) => `'${v.replace(/'/g, "''")}'`;
+const colonnesNeon = (table) => Object.entries(NEON_TABLES[table]).filter(([, d]) => d.sql).map(([c]) => c);
+const nouvelIdNeon = () => "recNEON" + crypto.randomBytes(5).toString("hex");
+
+function creationTables() {
+  const tables = Object.entries(NEON_TABLES).map(([table, champs]) =>
+    `create table if not exists ${nomSql(table)} (id text primary key default ('recNEON' || substr(md5(random()::text), 1, 10)), ` +
+    Object.entries(champs).filter(([, d]) => d.sql).map(([c, d]) => `${nomSql(c)} ${d.sql}`).join(", ") +
+    `, "Créé le" timestamptz not null default now())`);
+  return [
+    ...tables,
+    `create index if not exists exemplaires_film on "EXEMPLAIRES" ("Film")`,
+    `create unique index if not exists avis_membre_film on "AVIS" ("Membre", "Film")`,
+  ];
+}
+
+// Requêtes SQL par HTTPS (même protocole que le pilote officiel @neondatabase/serverless).
+// Une liste de requêtes s'exécute dans une seule transaction. Renvoie les lignes de chaque requête.
+async function neon(requetes) {
+  if (!requetes.length) return [];
+  const adresse = env("NEON_DATABASE_URL", "");
+  let hote;
+  try {
+    const u = new URL(adresse);
+    if (!/^postgres(ql)?:$/.test(u.protocol) || !u.hostname.includes(".")) throw new Error();
+    hote = u.hostname.replace(/^[^.]+\./, "api.");
+  } catch {
+    console.error("NEON_DATABASE_URL invalide"); // jamais l'adresse : elle contient le mot de passe
+    throw new HttpError(503, "Base Neon mal configurée");
+  }
+  const r = await fetch(`https://${hote}/sql`, {
+    method: "POST",
+    headers: { "Neon-Connection-String": adresse, "Neon-Raw-Text-Output": "true", "Content-Type": "application/json" },
+    body: JSON.stringify({ queries: requetes.map(([query, params = []]) => ({ query, params })) }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!r.ok) {
+    const d = await r.json().catch(() => ({}));
+    console.error("Neon", r.status, d.code || "");
+    if (r.status === 402 || r.status === 429) throw new HttpError(503, "Neon : limite gratuite atteinte, réessaie plus tard");
+    throw new Error("Neon " + r.status);
+  }
+  return (await r.json()).results.map((x) => x.rows);
+}
+
+// Formule Airtable → condition SQL. Ne connaît que les formes utilisées dans ce fichier ; le reste est refusé.
+function formuleVersSql(formule, table, params) {
+  let i = 0;
+  const lire = (re) => {
+    re.lastIndex = i;
+    const m = re.exec(formule);
+    if (m) i = re.lastIndex;
+    return m;
+  };
+  const exiger = (re) => lire(re) || (() => { throw new Error("Formule non prise en charge à la position " + i); })();
+  const colonne = () => {
+    const c = exiger(/\s*\{([^}]+)\}/y)[1];
+    const d = NEON_TABLES[table][c];
+    if (!d || !d.sql) throw new Error("Champ inconnu dans une formule : " + c);
+    return { sql: `t.${nomSql(c)}`, type: d.sql };
+  };
+  const condition = () => {
+    const f = lire(/\s*(AND|OR|NOT)\(/y);
+    if (f) {
+      const parts = [condition()];
+      while (lire(/\s*,/y)) parts.push(condition());
+      exiger(/\s*\)/y);
+      return f[1] === "NOT" ? `not (${parts[0]})` : `(${parts.join(f[1] === "AND" ? " and " : " or ")})`;
+    }
+    let gauche, type = "text";
+    if (lire(/\s*RECORD_ID\(\)/y)) gauche = "t.id";
+    else if (lire(/\s*LOWER\(/y)) { gauche = `lower(${colonne().sql})`; exiger(/\s*\)/y); }
+    else ({ sql: gauche, type } = colonne());
+    const op = lire(/\s*(!=|=)/y);
+    if (!op) {
+      if (type !== "boolean") throw new Error("Condition non prise en charge");
+      return `coalesce(${gauche}, false)`;
+    }
+    const v = exiger(/\s*("(?:[^"\\]|\\.)*"|\d+)/y)[1];
+    const texte = v[0] === '"';
+    params.push(texte ? v.slice(1, -1).replace(/\\(.)/g, "$1") : v);
+    return `${texte ? `coalesce(${gauche}::text, '')` : `coalesce(${gauche}::text, '0')`} ${op[1] === "=" ? "=" : "<>"} $${params.length}`;
+  };
+  const sql = condition();
+  if (i !== formule.length) throw new Error("Formule non prise en charge à la position " + i);
+  return sql;
+}
+
+// Champs au format Airtable → colonnes (liens à une seule valeur, adresse d'image).
+function versColonnes(table, fields) {
+  const out = {};
+  for (const [c, v] of Object.entries(fields)) {
+    const d = NEON_TABLES[table][c];
+    if (!d || !d.sql) throw new Error(`Champ inconnu : ${table}.${c}`);
+    if (v === undefined) continue;
+    if (d.forme === "lien") out[c] = (v || [])[0] || null;
+    else if (d.forme === "image") out[c] = ((v || [])[0] || {}).url || null;
+    else out[c] = v === "" ? null : v;
+  }
+  return out;
+}
+
+// Ligne Neon → enregistrement Airtable : champs vides absents, comme dans l'API d'Airtable.
+function versEnregistrement(table, ligne) {
+  const { id, fields } = JSON.parse(ligne.j);
+  const out = {};
+  for (const [c, v] of Object.entries(fields)) {
+    if (v === null || v === false || v === "" || (Array.isArray(v) && !v.length)) continue;
+    const forme = NEON_TABLES[table][c].forme;
+    out[c] = forme === "lien" ? [v] : forme === "image" ? [{ url: v }] : v;
+  }
+  return { id, fields: out };
+}
+
+const lectureSql = (table, champs) => {
+  const voulus = Object.entries(NEON_TABLES[table]).filter(([c]) => !champs || champs.includes(c));
+  return `jsonb_build_object('id', t.id, 'fields', jsonb_build_object(${voulus.map(([c, d]) => `${texteSql(c)}, ${d.calcul || `t.${nomSql(c)}`}`).join(", ")}))::text as j`;
+};
+
+const insertionSql = (table) => {
+  const cols = ["id", "Créé le", ...colonnesNeon(table)].map(nomSql).join(", ");
+  return `insert into ${nomSql(table)} (${cols}) select ${cols} from jsonb_populate_recordset(null::${nomSql(table)}, $1::jsonb)`;
+};
+
+async function commeAirtable(method, table, id, q, corps) {
+  // Pas de table GENRES dans Neon : les genres sont écrits en clair dans FILMS, l'identifiant d'un genre est son nom.
+  if (table === TABLE_GENRES) {
+    if (method !== "GET" || id) throw new Error("GENRES est en lecture seule");
+    const [lignes] = await neon([[`select distinct unnest("Genres") as g from "FILMS" order by g`]]);
+    return { records: lignes.map(({ g }) => ({ id: g, fields: { Genre: g } })) };
+  }
+  const relire = async (ids) => {
+    const [lignes] = await neon([[`select ${lectureSql(table)} from ${nomSql(table)} t where t.id in (select jsonb_array_elements_text($1::jsonb))`, [JSON.stringify(ids)]]]);
+    const parId = new Map(lignes.map((l) => versEnregistrement(table, l)).map((r) => [r.id, r]));
+    if (ids.some((x) => !parId.has(x))) throw new Error("Neon 404");
+    return ids.map((x) => parId.get(x));
+  };
+  if (method === "GET" && id) return (await relire([id]))[0];
+  if (method === "GET") {
+    const params = [];
+    const formule = q.get("filterByFormula");
+    const champs = q.getAll("fields[]");
+    const ou = formule ? ` where ${formuleVersSql(formule, table, params)}` : "";
+    const max = Number(q.get("maxRecords")) || 0;
+    const [lignes] = await neon([[`select ${lectureSql(table, champs.length ? champs : null)} from ${nomSql(table)} t${ou} order by t."Créé le", t.id${max ? ` limit ${Math.trunc(max)}` : ""}`, params]]);
+    return { records: lignes.map((l) => versEnregistrement(table, l)) };
+  }
+  if (method === "DELETE" && id) {
+    await neon([[`delete from ${nomSql(table)} where id = $1`, [id]]]);
+    return { id, deleted: true };
+  }
+  if (method === "POST") {
+    // Une milliseconde d'écart entre les lignes d'un lot : elles gardent leur ordre à la lecture.
+    const base = Date.now();
+    const lignes = (corps.records || [corps]).map((r, i) => ({ ...versColonnes(table, r.fields), id: nouvelIdNeon(), "Créé le": new Date(base + i).toISOString() }));
+    await neon([[insertionSql(table), [JSON.stringify(lignes)]]]);
+    const recs = await relire(lignes.map((l) => l.id));
+    return corps.records ? { records: recs } : recs[0];
+  }
+  if (method === "PATCH") {
+    const maj = (id ? [{ id, fields: corps.fields }] : corps.records).map((r) => ({ id: r.id, cols: versColonnes(table, r.fields) }));
+    await neon(maj.filter((m) => Object.keys(m.cols).length).map((m) => {
+      const cols = Object.keys(m.cols).map(nomSql);
+      return [`update ${nomSql(table)} t set ${cols.map((c) => `${c} = n.${c}`).join(", ")} from jsonb_populate_record(null::${nomSql(table)}, $1::jsonb) n where t.id = $2`, [JSON.stringify(m.cols), m.id]];
+    }));
+    const recs = await relire(maj.map((m) => m.id));
+    return id ? recs[0] : { records: recs };
+  }
+  throw new Error("Méthode non prise en charge : " + method);
+}
+
+// ----- Copie Airtable → Neon (administrateur, tant que STOCKAGE n'est pas « neon ») -----
+// POST /copier-vers-neon {}                → crée les tables, les vide, renvoie la première étape
+// POST /copier-vers-neon { table, offset } → copie 100 enregistrements, renvoie l'étape suivante (ou null)
+// Airtable est seulement lu. Relancer la copie repart de zéro.
+const COPIE_ORDRE = ["MEMBRES", "FILMS", "EXEMPLAIRES", "AVIS", "ACCES"]; // une table liée vient après sa cible
+const copieNeonPossible = (session) => !surNeon() && !!env("NEON_DATABASE_URL") && !!session.acces.fields[F.admin];
+
+async function copierVersNeon(session, corps) {
+  exigerAdmin(session);
+  if (surNeon()) throw new HttpError(409, "L'app utilise déjà Neon : la copie effacerait les nouvelles données");
+  if (!env("NEON_DATABASE_URL")) throw new HttpError(503, "Adresse Neon non configurée");
+
+  if (corps.table === undefined) {
+    await neon(creationTables().map((x) => [x]));
+    // Des lignes « recNEON » = l'app a déjà écrit dans Neon : on ne les efface pas.
+    const [neuves] = await neon([[COPIE_ORDRE.map((t) => `select id from ${nomSql(t)} where id like 'recNEON%'`).join(" union all ") + " limit 1"]]);
+    if (neuves.length) throw new HttpError(409, "Neon contient déjà des ajouts faits par l'app : copie refusée pour ne pas les effacer");
+    await neon([[`truncate ${Object.keys(NEON_TABLES).map(nomSql).join(", ")}`]]);
+    return { suite: { table: COPIE_ORDRE[0] } };
+  }
+
+  const { table, offset } = corps;
+  if (!COPIE_ORDRE.includes(table) || (offset !== undefined && (typeof offset !== "string" || !/^[\w/]{1,200}$/.test(offset)))) throw new HttpError(400, "Étape de copie invalide");
+  const q = new URLSearchParams({ pageSize: "100" });
+  if (offset) q.set("offset", offset);
+  const page = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
+  let recs = page.records || [];
+  const lus = recs.length;
+  // Les avis vides (sans film ou sans membre) ne veulent rien dire : absence d'avis = non vu.
+  if (table === "AVIS") recs = recs.filter((r) => (r.fields[FA.membre] || []).length && (r.fields[FA.film] || []).length);
+
+  let affiches = new Map();
+  let nomGenre = new Map();
+  if (table === "FILMS") {
+    const genres = await enCache("copie:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"]));
+    nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
+    affiches = await affichesTmdb(recs);
+  }
+  const lignes = recs.map((r) => {
+    const f = {};
+    for (const c of colonnesNeon(table)) if (r.fields[c] !== undefined) f[c] = r.fields[c];
+    if (table === "FILMS") {
+      f[FF.genres] = (f[FF.genres] || []).map((g) => nomGenre.get(g)).filter(Boolean);
+      // Les adresses d'images d'Airtable expirent en quelques heures : on garde celle de TMDb.
+      f[FF.affiche] = affiches.has(r.id) ? [{ url: affiches.get(r.id) }] : null;
+    }
+    return { ...versColonnes(table, f), id: r.id, "Créé le": r.createdTime || new Date().toISOString() };
+  });
+  if (lignes.length) await neon([[insertionSql(table), [JSON.stringify(lignes)]]]);
+
+  const suivante = COPIE_ORDRE[COPIE_ORDRE.indexOf(table) + 1];
+  const suite = page.offset ? { table, offset: page.offset } : suivante ? { table: suivante } : null;
+  const reponse = { table, copies: lignes.length, ignores: lus - lignes.length, sansAffiche: table === "FILMS" ? lignes.length - affiches.size : 0, suite };
+  if (!suite) {
+    const [[c]] = await neon([[`select ${COPIE_ORDRE.map((t) => `(select count(*) from ${nomSql(t)})::text as ${nomSql(t)}`).join(", ")}`]]);
+    reponse.dansNeon = Object.fromEntries(Object.entries(c).map(([t, v]) => [t, Number(v)]));
+  }
+  return reponse;
+}
+
+// Affiche actuelle de chaque film sur TMDb, 10 demandes à la fois. Map(id de la fiche → adresse).
+async function affichesTmdb(recs) {
+  const res = new Map();
+  const file = recs.filter((r) => Number.isInteger(r.fields[FF.idTmdb]));
+  const travailler = async () => {
+    for (let r; (r = file.shift()); ) {
+      try {
+        const d = await tmdb(`${r.fields[FF.type] === TYPE_SERIE ? "tv" : "movie"}/${r.fields[FF.idTmdb]}`, { language: "fr-FR" });
+        if (d && d.poster_path) res.set(r.id, afficheUrl(d.poster_path, "w500"));
+      } catch (e) {
+        console.error("Affiche TMDb", r.id, e.message);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 10 }, travailler));
+  return res;
 }
 
 // Échappe une valeur pour une formule Airtable entre guillemets doubles.
@@ -2196,4 +2494,4 @@ async function catalogueMusique() {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { viderCache: () => cache.clear(), appelsAirtable: () => appelsAirtable, nomsPersonnes, genresDemandes, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };
+export const _interne = { viderCache: () => cache.clear(), appelsAirtable: () => appelsAirtable, nomsPersonnes, genresDemandes, formuleVersSql, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };

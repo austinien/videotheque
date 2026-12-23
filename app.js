@@ -45,6 +45,7 @@ function afficherApp(membre) {
   $("bonjour").replaceChildren("Bonjour ", el("strong", { textContent: membre.prenom }), " 👋");
   $("bloc-import").hidden = !membre.admin;
   $("bloc-ajout-cd").hidden = !membre.admin;
+  $("btn-copie-neon").hidden = !membre.copieNeon;
   choisirOnglet(localStorage.getItem(CLE_ONGLET) === "musique" ? "musique" : "films");
 }
 
@@ -616,6 +617,35 @@ $("btn-notes-imdb").addEventListener("click", async () => {
     }
   } catch (e) {
     message("msg-notes", e.message);
+  } finally {
+    bouton.disabled = false;
+  }
+});
+
+// Copie Airtable → Neon (admin) : le serveur copie 100 enregistrements par appel et indique l'étape suivante.
+// Le bouton n'apparaît que si Neon est configuré et pas encore utilisé par l'app.
+$("btn-copie-neon").addEventListener("click", async () => {
+  const bouton = $("btn-copie-neon");
+  bouton.disabled = true;
+  const copies = {};
+  let sansAffiche = 0, dansNeon = null;
+  try {
+    message("msg-neon", "Préparation des tables…");
+    let { suite } = await api("/copier-vers-neon", { methode: "POST", corps: {} });
+    while (suite) {
+      const r = await api("/copier-vers-neon", { methode: "POST", corps: suite });
+      copies[r.table] = (copies[r.table] || 0) + r.copies;
+      sansAffiche += r.sansAffiche;
+      dansNeon = r.dansNeon;
+      suite = r.suite;
+      message("msg-neon", "Copie… " + (copies.FILMS || 0) + " fiches, " + (copies.EXEMPLAIRES || 0) + " exemplaires");
+    }
+    const complet = !!dansNeon && Object.keys(copies).every((t) => copies[t] === dansNeon[t]);
+    message("msg-neon", complet
+      ? "Copie terminée et vérifiée : " + copies.FILMS + " fiches, " + copies.EXEMPLAIRES + " exemplaires, " + copies.AVIS + " avis" + (sansAffiche ? " (" + sansAffiche + " sans affiche)" : "") + "."
+      : "Copie incomplète : relance-la.", complet);
+  } catch (e) {
+    message("msg-neon", "Copie interrompue : " + e.message + ". Tu peux la relancer.");
   } finally {
     bouton.disabled = false;
   }

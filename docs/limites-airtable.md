@@ -2,6 +2,8 @@
 
 État au 20 déc. 2026. Ce document explique la réorganisation faite pour tenir dans l'offre Free et les étapes de migration.
 
+> **Suite (23 déc. 2026)** : la collection dépasse cette offre. Le passage des films sur Neon est décrit dans [neon.md](neon.md).
+
 ## Les limites de l'offre Free
 
 - **1 000 enregistrements par base.**
