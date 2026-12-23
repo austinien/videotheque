@@ -484,13 +484,14 @@ function dessinerCartes() {
       const sup = c.dejaDansLaBase.supports.join(", ") || "sans exemplaire";
       const doublon = ligne.support && c.dejaDansLaBase.supports.includes(ligne.support);
       badges.push(el("span", { class: "badge " + (doublon ? "alerte" : ""), textContent: "Déjà dans la base (" + sup + ")" }));
-    } else if (c) badges.push(el("span", { class: "badge ok", textContent: e.media === "serie" ? "Nouvelle série" : "Nouveau film" }));
+    } else if (c && c.libre) badges.push(el("span", { class: "badge alerte", textContent: "Sans fiche TMDb" }));
+    else if (c) badges.push(el("span", { class: "badge ok", textContent: e.media === "serie" ? "Nouvelle série" : "Nouveau film" }));
     if (c && ligne.supportSuppose) badges.push(el("span", { class: "badge alerte", textContent: "Support supposé, vérifie" }));
     if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
     if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
 
     const corps = el("div", { class: "corps" },
-      el("div", { class: "lu", textContent: (ligne.photo ? "Photo " + ligne.photo + " · " : "") + "Lu : « " + e.titreLu + " »" + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
+      el("div", { class: "lu", textContent: (ligne.photo ? "Photo " + ligne.photo + " · " : "") + (e.titreLu ? "Lu : « " + e.titreLu + " »" : "Ajouté à la main") + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
       el("div", {}, ...badges));
 
     if (e.candidats.length) {
@@ -517,8 +518,9 @@ function dessinerCartes() {
           el("span", {}, steel, " ", el("label", { htmlFor: "steel-" + ligne.n, textContent: "Steelbook" }))));
       if (ligne.resultat) corps.append(el("div", { class: "badge " + (ligne.resultat.ok ? "ok" : "alerte"), textContent: ligne.resultat.texte }));
     }
+    if (!(ligne.resultat && ligne.resultat.ok)) corps.append(blocCorrection(ligne));
     const img = c && c.affiche ? el("img", { alt: "", src: c.affiche }) : el("div", { class: "sans-affiche" });
-    const etat = ligne.resultat && ligne.resultat.ok ? "importe" : ligne.importer ? e.statut : "ignore";
+    const etat = !e.candidats.length ? e.statut : ligne.resultat && ligne.resultat.ok ? "importe" : ligne.importer ? e.statut : "ignore";
     return el("div", { class: "carte " + etat }, img, corps);
   });
   $("cartes").replaceChildren(...cartes);
@@ -527,6 +529,74 @@ function dessinerCartes() {
   $("btn-vider").hidden = !lignesImport.length;
   $("btn-importer").textContent = "Importer la sélection (" + n + ")";
 }
+
+// Corriger une carte : autre titre, film ou série, ou ajout sans fiche TMDb.
+function blocCorrection(ligne) {
+  const e = ligne.element;
+  const k = (ligne.correction ||= { titre: e.titreProbable || e.titreLu || "", media: e.media || "film", ouvert: !e.candidats.length, texte: "" });
+  const titre = el("input", { type: "text", maxLength: 200, value: k.titre, placeholder: "Titre du DVD", "aria-label": "Titre à chercher" });
+  titre.addEventListener("input", () => { k.titre = titre.value; });
+  const media = el("select", { "aria-label": "Film ou série" }, el("option", { value: "film", textContent: "Film" }), el("option", { value: "serie", textContent: "Série" }));
+  media.value = k.media;
+  media.addEventListener("change", () => { k.media = media.value; });
+  const appliquer = (candidats) => {
+    e.media = k.media;
+    e.candidats = candidats;
+    e.saga = null;
+    e.statut = "a_verifier";
+    ligne.choix = candidats[0].tmdbId;
+    ligne.confirmerDoublon = false;
+    ligne.resultat = null;
+    const deja = candidats[0].dejaDansLaBase;
+    ligne.importer = !(deja && ligne.support && deja.supports.includes(ligne.support));
+    if (dejaDansLaListe(ligne)) ligne.importer = false;
+    k.ouvert = false;
+    k.texte = "";
+  };
+  const chercher = el("button", { type: "button", class: "petit", textContent: k.enCours ? "Recherche…" : "Chercher", disabled: !!k.enCours });
+  const lancer = async () => {
+    if (k.enCours) return;
+    if (!k.titre.trim()) { k.texte = "Écris un titre."; return dessinerCartes(); }
+    k.enCours = true;
+    k.texte = "";
+    dessinerCartes();
+    try {
+      const r = await api("/chercher-tmdb", { methode: "POST", corps: { titre: k.titre, media: k.media } });
+      const premiers = !membresImport.length;
+      recevoirMembres(r);
+      if (premiers && !ligne.proprietaire) ligne.proprietaire = $("proprietaire").value;
+      if (r.candidats.length) appliquer(r.candidats);
+      else k.texte = "Rien trouvé. Essaie un autre titre, ou ajoute-le sans fiche.";
+    } catch (err) {
+      k.texte = err.message;
+    } finally {
+      k.enCours = false;
+      dessinerCartes();
+    }
+  };
+  chercher.addEventListener("click", lancer);
+  titre.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); lancer(); } });
+  const sansFiche = el("button", { type: "button", class: "petit", textContent: "Ajouter sans fiche" });
+  sansFiche.addEventListener("click", () => {
+    const t = k.titre.trim();
+    if (!t) k.texte = "Écris un titre.";
+    // Numéro négatif propre à la carte : jamais confondu avec un ID TMDb ni avec une autre carte.
+    else appliquer([{ tmdbId: -ligne.n, libre: true, titre: t, annee: null, affiche: null, dejaDansLaBase: null }]);
+    dessinerCartes();
+  });
+  const bloc = el("details", { class: "correction", open: k.ouvert },
+    el("summary", { textContent: "✏️ Corriger le titre" }), titre, media,
+    el("div", { class: "ligne" }, chercher, sansFiche),
+    k.texte ? el("div", { class: "lu", role: "status", textContent: k.texte }) : null);
+  bloc.addEventListener("toggle", () => { k.ouvert = bloc.open; });
+  return bloc;
+}
+
+$("btn-ajout-titre").addEventListener("click", () => {
+  lignesImport.unshift({ n: ++compteurLignes, photo: null, element: { titreLu: "", candidats: [], statut: "a_identifier", personnes: [] }, choix: null, support: "DVD", steelbook: false, proprietaire: $("proprietaire").value, importer: false });
+  dessinerCartes();
+  $("cartes").querySelector("input[type=text]").focus();
+});
 
 let compteurLignes = 0;
 const PHOTOS_MAX = 30; // en attente à la fois ; le serveur garde son quota journalier
@@ -541,7 +611,7 @@ function ajouterResultat(r, photo) {
   const supportPhoto = Object.keys(freq).sort((a, b) => freq[b] - freq[a])[0] || null;
   for (const e of r.elements) {
     const ligne = { n: ++compteurLignes, photo, element: e, choix: e.choix, support: e.support || supportPhoto, supportSuppose: !e.support && !!supportPhoto, steelbook: e.steelbook, proprietaire: $("proprietaire").value, importer: false };
-    ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable && e.confianceLecture !== "basse"; // titre deviné : à cocher soi-même
+    ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable && !e.typeIncertain && e.confianceLecture !== "basse"; // titre deviné : à cocher soi-même
     lignesImport.push(ligne);
     // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
     if (dejaDansLaListe(ligne)) ligne.importer = false;
@@ -668,7 +738,7 @@ $("btn-importer").addEventListener("click", async () => {
         methode: "POST",
         corps: {
           elements: lot.map((l) => ({
-            tmdbId: l.choix, media: l.element.media, support: l.support, steelbook: l.steelbook,
+            ...(choixCourant(l).libre ? { titreLibre: choixCourant(l).titre } : { tmdbId: l.choix }), media: l.element.media, support: l.support, steelbook: l.steelbook,
             coffret: l.element.coffret || undefined, edition: l.element.edition || undefined, emplacement: emplacement || undefined,
             proprietaire: l.proprietaire || undefined,
             doublon: l.confirmerDoublon === true,

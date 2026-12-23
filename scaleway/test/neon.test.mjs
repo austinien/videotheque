@@ -176,6 +176,10 @@ test("import : nouveau film puis doublon, sans confondre film et série de même
   assert.deepEqual([heat.Titre, heat["Réalisateurs"], heat.Genres, heat.Affiche], ["Heat", "Michael Mann", ["Crime"], "https://image.tmdb.org/t/p/w500/heat.jpg"]);
   assert.match(heat.id, /^recNEON[0-9a-f]{10}$/);
   assert.equal((await appel("importer", { elements: [element] })).resultats[0].statut, "doublon");
+  // sans fiche TMDb : titre avec guillemets et apostrophe, retrouvé dans Postgres
+  const libre = { titreLibre: `L'effet "Papayon"`, support: "DVD", steelbook: false };
+  assert.equal((await appel("importer", { elements: [libre] })).resultats[0].statut, "film_et_exemplaire");
+  assert.equal((await appel("importer", { elements: [libre] })).resultats[0].statut, "doublon");
   assert.equal(appelsAirtable, 0);
 });
 
