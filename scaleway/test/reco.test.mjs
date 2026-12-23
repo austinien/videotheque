@@ -161,7 +161,7 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
     affiche: "https://dl.airtable.com/heat-large.jpg", notes: { imdb: null, tmdb: null }, id: HEAT, vu: false, monAvis: null,
     avisFamille: [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }],
-    resume: "Long synopsis TMDb de Heat.", raison: "R1",
+    exemplaires: [], resume: "Long synopsis TMDb de Heat.", raison: "R1",
   });
   assert.equal(r.films[1].acteurs[0], "Tom Hardy");
   assert.equal(r.films[1].affiche, null);
@@ -381,4 +381,23 @@ test("catalogue gardé en cache entre deux recommandations", async () => {
   const avant2 = _interne.appelsAirtable();
   await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
   assert.ok(second <= _interne.appelsAirtable() - avant2 - 3, `cache : ${second} appels au lieu de ${_interne.appelsAirtable() - avant2}`);
+});
+
+test("propriétaire : affiché sur les cartes, exemplaires sans propriétaire ignorés, panne sans effet", async () => {
+  const [E1, E2, E3] = [ID("ex1"), ID("ex2"), ID("ex3")];
+  tables.EXEMPLAIRES = {
+    [E1]: { Support: "DVD", "Propriétaire": [M_TOM] },
+    [E2]: { Support: "Blu-ray", "Propriétaire": [M_JULIEN, M_TOM] },
+    [E3]: { Support: "DVD" },
+  };
+  tables.FILMS[HEAT].EXEMPLAIRES = [E1, E2, E3];
+  const attendu = [{ support: "DVD", proprietaires: ["Tom"] }, { support: "Blu-ray", proprietaires: ["Julien", "Tom"] }];
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
+  const reco = () => appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } });
+  assert.deepEqual(lire(await reco()).films[0].exemplaires, attendu);
+  assert.deepEqual(lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "heat" } })).films[0].exemplaires, attendu);
+  delete tables.EXEMPLAIRES;
+  const r = await reco();
+  assert.equal(r.statusCode, 200);
+  assert.deepEqual(lire(r).films[0].exemplaires, []);
 });

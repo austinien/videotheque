@@ -593,7 +593,7 @@ ${catalogue}`;
   for (const c of resultat.choix || []) if (parId.has(c.id) && !choix.some((x) => x.id === c.id) && choix.length < RECO_FILMS_MAX) choix.push(c);
 
   // Compléments pour les cartes : affiche, acteurs, réalisateurs.
-  const details = choix.length ? await chercherParIds(TABLE_FILMS, choix.map((c) => c.id), [FF.affiche, FF.synopsis]) : [];
+  const details = choix.length ? await chercherParIds(TABLE_FILMS, choix.map((c) => c.id), [FF.affiche, FF.synopsis, FF.exemplaires]) : [];
   const synopsisDe = new Map(details.map((d) => [d.id, d.fields[FF.synopsis] || ""]));
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
@@ -615,7 +615,7 @@ ${catalogue}`;
   }
   const noms = (liste) => liste.map((x) => (ID_REC.test(x) ? nomPersonne.get(x) : x)).filter(Boolean);
 
-  const famille = await avisFamilleDe(avis, choix.map((c) => c.id), membreId);
+  const [famille, proprietaires] = await Promise.all([avisFamilleDe(avis, choix.map((c) => c.id), membreId), proprietairesDe(details)]);
 
   return {
     intro: typeof resultat.intro === "string" ? resultat.intro : "",
@@ -635,6 +635,7 @@ ${catalogue}`;
         vu: !!(a && a.fields[FA.vu]),
         monAvis: avisPublic(a),
         avisFamille: famille(f.id),
+        exemplaires: proprietaires(f.id),
         // L'histoire : le synopsis TMDb (concret : noms, lieux, intrigue), sinon le résumé IA.
         resume: synopsisDe.get(f.id) || x[FF.resumeIa] || "",
         raison: c.raison,
@@ -705,6 +706,40 @@ async function avisFamilleDe(tousLesAvis, filmIds, membreId) {
       .sort((x, y) => (y.note ?? 0) - (x.note ?? 0) || x.prenom.localeCompare(y.prenom, "fr"));
 }
 
+// ---------- Propriétaire d'un exemplaire (EXEMPLAIRES.Propriétaire → MEMBRES) ----------
+// Membres de la famille { id, prenom }, gardés 10 min en cache.
+async function listeMembres() {
+  return enCache("membres", 10 * 60000, async () =>
+    (await chercherTout(TABLE_MEMBRES, "", ["Prénom"]))
+      .map((m) => ({ id: m.id, prenom: texteChamp(m.fields["Prénom"]) }))
+      .filter((m) => m.prenom)
+      .sort((a, b) => a.prenom.localeCompare(b.prenom, "fr")));
+}
+
+// fiches : enregistrements FILMS lus avec le champ EXEMPLAIRES.
+// Renvoie une fonction filmId → [{ support, proprietaires: [prénom] }], sans les exemplaires dont le propriétaire est vide.
+// Une panne ici ne doit pas empêcher d'afficher les films.
+async function proprietairesDe(fiches) {
+  const ids = [...new Set(fiches.flatMap((f) => f.fields[FF.exemplaires] || []))];
+  if (!ids.length) return () => [];
+  try {
+    const [exemplaires, membres] = await Promise.all([
+      chercherParIds(TABLE_EXEMPLAIRES, ids, [FE.support, FE.proprietaire]),
+      listeMembres(),
+    ]);
+    const prenomDe = new Map(membres.map((m) => [m.id, m.prenom]));
+    const exParId = new Map(exemplaires.map((x) => [x.id, {
+      support: x.fields[FE.support] || null,
+      proprietaires: (x.fields[FE.proprietaire] || []).map((id) => prenomDe.get(id)).filter(Boolean),
+    }]));
+    const parFilm = new Map(fiches.map((f) => [f.id, (f.fields[FF.exemplaires] || []).map((id) => exParId.get(id)).filter((x) => x && x.proprietaires.length)]));
+    return (fid) => parFilm.get(fid) || [];
+  } catch (e) {
+    console.error("Propriétaires illisibles :", e.message);
+    return () => [];
+  }
+}
+
 function dateValide(v) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
   const t = Date.parse(v + "T00:00:00Z");
@@ -762,9 +797,9 @@ async function chercherFilm(session, corps) {
     .map(([, f]) => f);
   if (!trouves.length) return { films: [] };
   const ids = trouves.map((f) => f.id);
-  const [details, tousLesAvis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche]), chercherTout(TABLE_AVIS, "", Object.values(FA))]);
+  const [details, tousLesAvis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche, FF.exemplaires]), chercherTout(TABLE_AVIS, "", Object.values(FA))]);
   const avis = await avisDuMembre(membreId, ids, tousLesAvis);
-  const famille = await avisFamilleDe(tousLesAvis, ids, membreId);
+  const [famille, proprietaires] = await Promise.all([avisFamilleDe(tousLesAvis, ids, membreId), proprietairesDe(details)]);
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
     return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
@@ -779,6 +814,7 @@ async function chercherFilm(session, corps) {
       notes: notesPubliques(f.fields),
       monAvis: avisPublic(avis.get(f.id)),
       avisFamille: famille(f.id),
+      exemplaires: proprietaires(f.id),
     })),
   };
 }
@@ -820,7 +856,7 @@ const MEDIAS = ["film", "serie"];
 const cleMedia = (media, id) => `${media}:${id}`;
 const FE = {
   nom: "Exemplaire", film: "Film", support: "Support", edition: "Édition", coffret: "Coffret",
-  steelbook: "Steelbook", emplacement: "Emplacement", notes: "Notes",
+  steelbook: "Steelbook", emplacement: "Emplacement", notes: "Notes", proprietaire: "Propriétaire",
 };
 
 function exigerAdmin(session) {
@@ -1216,6 +1252,8 @@ async function analyserPhoto(session, corps) {
   }
   return {
     modele,
+    membres: await listeMembres(), // choix du propriétaire
+    moi: texteChamp(session.acces.fields["Membre"]) || null, // proposé par défaut
     usage: usage ? { entree: usage.input_tokens, sortie: usage.output_tokens } : null,
     elements,
   };
@@ -1257,9 +1295,12 @@ function validerElement(e) {
   const media = e.media === undefined ? "film" : e.media;
   if (!MEDIAS.includes(media)) throw new HttpError(400, "Type invalide");
   const texte = (v, max) => (v === undefined || v === null || v === "" ? null : typeof v === "string" ? v.trim().slice(0, max) : (() => { throw new HttpError(400, "Champ texte invalide"); })());
+  const proprietaire = e.proprietaire === undefined || e.proprietaire === null || e.proprietaire === "" ? null : e.proprietaire;
+  if (proprietaire !== null && (typeof proprietaire !== "string" || !ID_REC.test(proprietaire))) throw new HttpError(400, "Propriétaire invalide");
   return {
     tmdbId,
     media,
+    proprietaire,
     support: e.support,
     coffret: texte(e.coffret, 200),
     edition: texte(e.edition, 200),
@@ -1275,6 +1316,11 @@ async function importer(session, corps) {
   if (corps.elements.length > IMPORT_MAX) throw new HttpError(400, `${IMPORT_MAX} éléments maximum par import`);
   const elements = corps.elements.map(validerElement);
   if (!env("TMDB_TOKEN")) throw new HttpError(503, "Import photo non configuré");
+
+  if (elements.some((e) => e.proprietaire)) {
+    const membres = new Set((await listeMembres()).map((m) => m.id));
+    if (elements.some((e) => e.proprietaire && !membres.has(e.proprietaire))) throw new HttpError(400, "Propriétaire inconnu");
+  }
 
   const existants = await existantsParTmdb(elements.map((e) => ({ media: e.media, id: e.tmdbId })));
   const jour = new Date().toISOString().slice(0, 10);
@@ -1375,6 +1421,7 @@ async function importer(session, corps) {
         ...(e.coffret ? { [FE.coffret]: e.coffret } : {}),
         ...(e.edition ? { [FE.edition]: e.edition } : {}),
         ...(e.emplacement ? { [FE.emplacement]: e.emplacement } : {}),
+        ...(e.proprietaire ? { [FE.proprietaire]: [e.proprietaire] } : {}),
         [FE.steelbook]: e.steelbook,
         [FE.notes]: `Importé depuis une photo le ${jour}`,
       };
