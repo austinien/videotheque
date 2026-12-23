@@ -78,6 +78,10 @@
       <input id="photo" type="file" accept="image/*" multiple>
       <label for="emplacement">Emplacement (facultatif, pour tout le lot)</label>
       <input id="emplacement" maxlength="100" placeholder="Ex. Salon, étagère 2">
+      <div id="bloc-proprietaire" hidden>
+        <label for="proprietaire">Propriétaire (pour tout le lot, modifiable sur chaque carte)</label>
+        <select id="proprietaire"></select>
+      </div>
       <div id="msg-import" class="message" role="status"></div>
       <div id="cartes"></div>
       <button id="btn-importer" hidden>Importer la sélection</button>
