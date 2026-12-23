@@ -1176,10 +1176,10 @@ async function chercherFilm(session, corps) {
 
 const PHOTO_CORPS_MAX = 4_000_000; // ~3 Mo d'image en base64
 const PHOTO_IMAGE_MAX = 3_800_000;
-const OBJETS_MAX = 80; // titres retenus par photo
+const OBJETS_MAX = 150; // titres retenus par photo
 // La réflexion du modèle compte dans cette limite, et chaque boîtier prend une centaine de jetons :
 // avec 4000, une étagère bien remplie était coupée en route et toute la photo était perdue.
-const PHOTO_SORTIE_MAX = 24000;
+const PHOTO_SORTIE_MAX = 32000;
 const PHOTO_DELAI_MS = 220000; // la fonction Scaleway est limitée à 300 s
 const IMPORT_MAX = 40; // éléments par import
 const TABLE_FILMS = "FILMS";
@@ -1588,7 +1588,10 @@ async function analyserPhoto(session, corps) {
     if (e.statutOpenAI !== 400) throw e;
     return lireAvec("high");
   });
-  const objets = (Array.isArray(resultat.objets) ? resultat.objets : []).slice(0, OBJETS_MAX);
+  const lus = Array.isArray(resultat.objets) ? resultat.objets : [];
+  const objets = lus.slice(0, OBJETS_MAX);
+  // Jamais de coupe silencieuse : les titres au-delà de la limite sont signalés à l'écran.
+  const enTrop = lus.length > OBJETS_MAX ? [`${lus.length - OBJETS_MAX} titres lus en trop pour une seule photo : photographie ce carton en deux fois`] : [];
 
   const elements = (await parLots(objets, 5, async (o) => {
     const titre = String(o.titre_probable || o.titre_lu || "").slice(0, 200).trim();
@@ -1658,7 +1661,7 @@ async function analyserPhoto(session, corps) {
     moi: texteChamp(session.acces.fields["Membre"]) || null, // proposé par défaut
     usage: usage ? { entree: usage.input_tokens, sortie: usage.output_tokens } : null,
     boitiersVus: Number.isInteger(resultat.nb_boitiers) ? resultat.nb_boitiers : null,
-    illisibles: (Array.isArray(resultat.illisibles) ? resultat.illisibles : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 40).map((x) => x.trim().slice(0, 160)),
+    illisibles: enTrop.concat(Array.isArray(resultat.illisibles) ? resultat.illisibles : []).filter((x) => typeof x === "string" && x.trim()).slice(0, 40).map((x) => x.trim().slice(0, 160)),
     elements,
   };
 }

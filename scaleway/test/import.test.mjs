@@ -376,7 +376,7 @@ test("photo : la cause de l'échec est claire (réponse coupée, délai, saturat
   assert.deepEqual(await essai(() => { throw new DOMException("délai", "TimeoutError"); }), [504, "L'IA a mis trop de temps à répondre"]);
   assert.deepEqual(await essai((rep) => rep(429, { error: { code: "rate_limit_exceeded" } })), [503, "OpenAI est saturé, réessaie dans une minute"]);
   assert.deepEqual(await essai((rep) => rep(429, { error: { code: "insufficient_quota" } })), [502, "OpenAI : quota ou crédit épuisé"]);
-  assert.ok(appelsOpenAI.every((a) => a.max_output_tokens === 24000 && a.reasoning === undefined));
+  assert.ok(appelsOpenAI.every((a) => a.max_output_tokens === 32000 && a.reasoning === undefined));
 });
 
 test("photo : une panne TMDb sur un titre ne fait pas perdre les autres", async () => {
@@ -408,4 +408,16 @@ test("photo : pleine résolution, repli si le modèle la refuse, boîtiers non r
   assert.equal((await appel("analyser-photo", { image: IMAGE })).statusCode, 200);
   assert.deepEqual(appelsOpenAI.map(detail), ["original", "original", "high"]);
   assert.equal(Object.values(tables.COMPTEURS)[0].Nombre, 2); // le repli ne compte pas une photo de plus
+});
+
+test("photo : un gros carton n'est jamais coupé en silence", async () => {
+  const [, , inter] = reponseVision.objets;
+  reponseVision.objets = Array.from({ length: 100 }, () => inter);
+  let r = lire(await appel("analyser-photo", { image: IMAGE }));
+  assert.equal(r.elements.length, 100);
+  assert.deepEqual(r.illisibles, []);
+  reponseVision.objets = Array.from({ length: 153 }, () => inter);
+  r = lire(await appel("analyser-photo", { image: IMAGE }));
+  assert.equal(r.elements.length, 150);
+  assert.match(r.illisibles[0], /^3 titres lus en trop/);
 });

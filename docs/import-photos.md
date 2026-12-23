@@ -32,7 +32,8 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 
 - Photo non lue : l'écran liste chaque photo concernée avec son numéro (son rang dans la sélection) et la cause, et « Relire » les renvoie sans les rechoisir. Chaque relecture compte dans le quota du jour. Un titre que TMDb ne peut pas chercher sort « introuvable » au lieu de faire échouer la photo entière.
 - Boîtiers manquants : l'IA compte d'abord les boîtiers visibles, puis décrit ceux qu'elle ne reconnaît pas (place et raison) ; l'écran les liste par photo. Un titre deviné (confiance basse) a sa carte, mais décochée.
-- Limite de réponse de l'IA : 24 000 jetons par photo (réflexion comprise) et 220 s, 80 titres au plus. Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
+- Limite de réponse de l'IA : 32 000 jetons par photo (réflexion comprise) et 220 s, 150 titres au plus (le surplus est signalé). Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
+- Premier carton réel (23 déc. 2026, environ 76 boîtiers) : 80 titres lus, 1 signalé non reconnu, 10 141 + 6 304 jetons, soit environ 4 centimes de dollar.
 
 ## Coûts
 
