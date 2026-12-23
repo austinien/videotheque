@@ -173,8 +173,11 @@ test("avis : seulement ceux du membre de la session ; absence d'avis = non vu", 
   reponseOpenAI = { intro: "", choix: [] };
   await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action", membre: "Julien" } });
   const consigne = appelsOpenAI[0].input[0].content[0].text;
-  assert.match(consigne, /Mad Max.*Tom : vu, note 9\/10/);
-  assert.match(consigne, /Heat.*Tom : non vu/);
+  const [catalogue, avisDeTom] = consigne.split("AVIS DE Tom");
+  assert.match(avisDeTom, /Mad Max.* \| vu, note 9\/10/);
+  assert.doesNotMatch(avisDeTom, /Heat/); // absent de ses avis = non vu
+  assert.match(avisDeTom, /absent de cette liste est non vu/);
+  assert.match(catalogue, /Heat/);
   assert.doesNotMatch(consigne, /secret de Julien|Julien/);
 });
 
@@ -400,4 +403,16 @@ test("propriétaire : affiché sur les cartes, exemplaires sans propriétaire ig
   const r = await reco();
   assert.equal(r.statusCode, 200);
   assert.deepEqual(lire(r).films[0].exemplaires, []);
+});
+
+test("vitesse : réflexion courte, et début du texte identique d'une demande et d'un membre à l'autre", async () => {
+  reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "Un duel." }] };
+  await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film pour ce soir" } });
+  await appel("recommandation", { jeton: jetonPour(JULIEN), corps: { demande: "quelque chose de court" } });
+  const [a, b] = appelsOpenAI.map((x) => x.input[0].content[0].text);
+  assert.deepEqual(appelsOpenAI[0].reasoning, { effort: "low" });
+  const commun = a.split("PERSONNE :")[0];
+  assert.ok(commun.includes("FILMS DISPONIBLES") && commun.includes("Heat"));
+  assert.ok(b.startsWith(commun));
+  assert.ok(!commun.includes("ce soir"));
 });
