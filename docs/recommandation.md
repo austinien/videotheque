@@ -42,7 +42,7 @@ Constat de Thomas, app sur Neon : une trentaine de secondes par demande avec 372
 - aucun effort de réflexion n'était demandé : GPT-6 Luna prend alors `medium` ;
 - tout le catalogue (plus de 100 000 caractères) était relu à chaque demande, car il était placé après la demande et contenait les avis.
 
-Corrections (**code testé localement, gain à mesurer en réel**) :
+Corrections (**en service** : environ 8 secondes mesurées par Thomas au lieu d'une trentaine) :
 
 - `OPENAI_EFFORT_RECO`, défaut `low`. Remettre `medium` si les choix sont moins bons ; `none` va plus vite encore ;
 - règles et catalogue au début, puis personne, avis et demande : OpenAI garde le début en mémoire 30 min ;

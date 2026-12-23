@@ -15,6 +15,7 @@ const { handle, _interne } = await import("../handler.js");
 const rid = (x) => "rec" + x.padEnd(14, "x");
 const TOM = rid("Tom"), JULIEN = rid("Julien"), A_TOM = rid("AccesTom"), A_JULIEN = rid("AccesJulien");
 const ALIEN = rid("Alien"), SERIE = rid("Serie"), ENRICHIR = rid("Enrichir"), SF = rid("SF"), HORREUR = rid("Horreur");
+const RELEASE = "d6ba59eb-2032-4919-8aff-138076f83939", GROUPE = "f5f5f462-ad69-3db4-9c1b-a88aec7790e3", ARTISTE = "f8e2ddaf-f556-4e1f-8ab2-f111bc6410ee";
 let airtable, appelsAirtable, tmdbEnPanne, derniereConsigne;
 const db = new PGlite();
 
@@ -67,6 +68,15 @@ globalThis.fetch = async (input, opts = {}) => {
     if (media === "movie" && id === "949")
       return rep(200, { id: 949, title: "Heat", original_title: "Heat", release_date: "1995-12-15", overview: "Un braqueur.", runtime: 170, vote_average: 7.94, poster_path: "/heat.jpg", genres: [{ name: "Crime" }], credits: { crew: [{ job: "Director", name: "Michael Mann" }], cast: [{ name: "Al Pacino" }] } });
     return id === "5" ? rep(404, {}) : rep(200, { poster_path: `/${media}-${id}.jpg` });
+  }
+  if (url.hostname === "musicbrainz.org") {
+    if (url.pathname.includes("/release-group/")) return rep(200, { genres: [{ name: "rock", count: 3 }] });
+    return rep(200, {
+      id: RELEASE, title: "Idéal standard", date: "2005", barcode: "094634360401", "cover-art-archive": { front: true },
+      "artist-credit": [{ name: "Jean-Louis Aubert", artist: { id: ARTISTE, name: "Jean-Louis Aubert" } }],
+      "release-group": { id: GROUPE, title: "Idéal standard", "first-release-date": "2005", "primary-type": "Album" },
+      media: [{ tracks: [{ title: "Parle-moi", length: 221000 }] }], "label-info": [{ label: { name: "Virgin" } }], genres: [],
+    });
   }
   if (url.hostname === "api.openai.com") {
     const corps = JSON.parse(opts.body);
@@ -219,4 +229,26 @@ test("panne Neon : message générique, jamais l'adresse de connexion", async ()
   const r = await appel("session");
   assert.equal(r.statut, 500);
   assert.ok(!JSON.stringify(r).includes("motdepasse"));
+});
+
+test("CDthèque : ajout, doublon, catalogue et date d'ajout dans Neon, sans Airtable", async () => {
+  const element = { releaseId: RELEASE, support: "CD", emplacement: "Salon" };
+  assert.equal((await appel("musique-importer", { elements: [element] })).resultats[0].statut, "album_et_exemplaire");
+  assert.equal((await appel("musique-importer", { elements: [element] })).resultats[0].statut, "doublon");
+  assert.equal((await appel("musique-importer", { elements: [{ ...element, support: "Vinyle" }] })).resultats[0].statut, "exemplaire");
+  const { albums } = await appel("musique-catalogue");
+  assert.equal(albums.length, 1);
+  assert.deepEqual(albums[0].artistes, ["Jean-Louis Aubert"]);
+  assert.equal(albums[0].pochette, `https://coverartarchive.org/release/${RELEASE}/front-500`);
+  assert.deepEqual(albums[0].exemplaires.map((x) => [x.support, x.emplacement]), [["CD", "Salon"], ["Vinyle", "Salon"]]);
+  assert.ok(Date.parse(albums[0].ajout) > Date.now() - 60000);
+  assert.equal(appelsAirtable, 0);
+});
+
+test("copie des films : ne vide jamais la CDthèque", async () => {
+  await db.query(`insert into "ARTISTES" ("Nom") values ('Hugues Aufray')`);
+  delete process.env.STOCKAGE;
+  _interne.viderCache();
+  assert.equal((await copier()).total.FILMS, 233);
+  assert.equal((await db.query(`select 1 from "ARTISTES"`)).rows.length, 1);
 });

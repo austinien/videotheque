@@ -191,7 +191,7 @@ async function airtable(method, chemin, corps, base = env("AIRTABLE_BASE_ID")) {
 }
 
 // ---------- Neon (Postgres) ----------
-// Avec STOCKAGE=neon, les tables de films vivent dans Neon. La CDthèque reste dans sa base Airtable.
+// Avec STOCKAGE=neon, toutes les tables vivent dans Neon : films, accès et CDthèque.
 // Le reste du code ne change pas : commeAirtable() répond dans le format d'Airtable
 // (mêmes noms de champs, liens en listes d'identifiants, champs vides absents).
 // Les identifiants « rec… » d'Airtable sont conservés par la copie ; les nouveaux commencent par « recNEON ».
@@ -229,6 +229,20 @@ const NEON_TABLES = {
     "Prénom": { calcul: `(select jsonb_build_array(m."Prénom") from "MEMBRES" m where m.id = t."Membre")` },
   },
   COMPTEURS: { "Clé": { sql: "text" }, "Nombre": { sql: "integer" }, "Début": { sql: "timestamptz" } },
+  // CDthèque
+  ARTISTES: { "Nom": { sql: "text" }, "ID MusicBrainz": { sql: "text" } },
+  ALBUMS: {
+    "Titre": { sql: "text" }, "Artistes": { sql: "text[]" }, "Année": { sql: "integer" }, "Pochette": { sql: "text", forme: "image" },
+    "Genres": { sql: "text[]" }, "Type": { sql: "text" }, "Label": { sql: "text" }, "Pistes": { sql: "text" }, "Durée": { sql: "integer" },
+    "Tags / ambiance": { sql: "text[]" }, "Résumé IA": { sql: "text" }, "ID MusicBrainz": { sql: "text" }, "ID Deezer": { sql: "text" },
+    "À vérifier": { sql: "boolean" },
+    "Exemplaires": { calcul: `(select jsonb_agg(e.id order by e."Créé le", e.id) from "EXEMPLAIRES_MUSIQUE" e where e."Album" = t.id)` },
+  },
+  EXEMPLAIRES_MUSIQUE: {
+    "Exemplaire": { sql: "text" }, "Album": { sql: `text references "ALBUMS"(id) on delete cascade`, forme: "lien" },
+    "Support": { sql: "text" }, "Édition": { sql: "text" }, "Code-barres": { sql: "text" }, "ID MusicBrainz release": { sql: "text" },
+    "Emplacement": { sql: "text" }, "Prêté à": { sql: "text" }, "Notes": { sql: "text" },
+  },
 };
 // Noms venus de NEON_TABLES uniquement (jamais d'une requête) ; les valeurs passent toujours en paramètres.
 const nomSql = (n) => `"${n.replace(/"/g, '""')}"`;
@@ -244,6 +258,7 @@ function creationTables() {
   return [
     ...tables,
     `create index if not exists exemplaires_film on "EXEMPLAIRES" ("Film")`,
+    `create index if not exists exemplaires_musique_album on "EXEMPLAIRES_MUSIQUE" ("Album")`,
     `create unique index if not exists avis_membre_film on "AVIS" ("Membre", "Film")`,
   ];
 }
@@ -336,19 +351,19 @@ function versColonnes(table, fields) {
 
 // Ligne Neon → enregistrement Airtable : champs vides absents, comme dans l'API d'Airtable.
 function versEnregistrement(table, ligne) {
-  const { id, fields } = JSON.parse(ligne.j);
+  const { id, createdTime, fields } = JSON.parse(ligne.j);
   const out = {};
   for (const [c, v] of Object.entries(fields)) {
     if (v === null || v === false || v === "" || (Array.isArray(v) && !v.length)) continue;
     const forme = NEON_TABLES[table][c].forme;
     out[c] = forme === "lien" ? [v] : forme === "image" ? [{ url: v }] : v;
   }
-  return { id, fields: out };
+  return { id, createdTime, fields: out };
 }
 
 const lectureSql = (table, champs) => {
   const voulus = Object.entries(NEON_TABLES[table]).filter(([c]) => !champs || champs.includes(c));
-  return `jsonb_build_object('id', t.id, 'fields', jsonb_build_object(${voulus.map(([c, d]) => `${texteSql(c)}, ${d.calcul || `t.${nomSql(c)}`}`).join(", ")}))::text as j`;
+  return `jsonb_build_object('id', t.id, 'createdTime', t."Créé le", 'fields', jsonb_build_object(${voulus.map(([c, d]) => `${texteSql(c)}, ${d.calcul || `t.${nomSql(c)}`}`).join(", ")}))::text as j`;
 };
 
 const insertionSql = (table) => {
@@ -417,10 +432,11 @@ async function copierVersNeon(session, corps) {
 
   if (corps.table === undefined) {
     await neon(creationTables().map((x) => [x]));
+    // La CDthèque n'est pas concernée par cette copie : ses tables ne sont jamais vidées.
     // Des lignes « recNEON » = l'app a déjà écrit dans Neon : on ne les efface pas.
     const [neuves] = await neon([[COPIE_ORDRE.map((t) => `select id from ${nomSql(t)} where id like 'recNEON%'`).join(" union all ") + " limit 1"]]);
     if (neuves.length) throw new HttpError(409, "Neon contient déjà des ajouts faits par l'app : copie refusée pour ne pas les effacer");
-    await neon([[`truncate ${Object.keys(NEON_TABLES).map(nomSql).join(", ")}`]]);
+    await neon([[`truncate ${[...COPIE_ORDRE, TABLE_COMPTEURS].map(nomSql).join(", ")}`]]);
     return { suite: { table: COPIE_ORDRE[0] } };
   }
 
@@ -1863,7 +1879,7 @@ async function mettreAJourNotes(session) {
 // ne garde que les champs utiles, raccourcis et vérifiés (identifiants, code-barres, genres, adresses de pochette).
 
 const TABLE_ALBUMS = "ALBUMS";
-// La CDthèque a sa propre base Airtable (offre gratuite : 1 000 enregistrements par base).
+// Sur Airtable, la CDthèque a sa propre base (offre gratuite : 1 000 enregistrements par base). Sans effet avec STOCKAGE=neon.
 // Sans AIRTABLE_BASE_MUSIQUE, les tables musique sont cherchées dans la base des films.
 const baseMusique = () => env("AIRTABLE_BASE_MUSIQUE", env("AIRTABLE_BASE_ID"));
 const TABLE_ARTISTES = "ARTISTES";
@@ -2499,7 +2515,7 @@ async function importerCd(session, corps) {
         [FAL.pistes]: pistes.texte || undefined,
         [FAL.duree]: pistes.minutes || undefined,
         ...(r.deezerId ? { [FAL.idDeezer]: r.deezerId } : { [FAL.idMb]: rg }),
-        // Pochette de l'édition si elle existe, sinon celle de l'album : Airtable la télécharge lui-même.
+        // Pochette de l'édition si elle existe, sinon celle de l'album (Airtable en fait une copie, Neon garde l'adresse).
         [FAL.pochette]: r.deezerId
           ? r.pochetteDeezer ? [{ url: r.pochetteDeezer }] : undefined
           : [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg, 500) }],

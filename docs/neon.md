@@ -1,6 +1,9 @@
-# Films dans Neon (Postgres)
+# Vidéothèque dans Neon (Postgres)
 
-État au 23 déc. 2026. Statut : **code testé localement**, y compris sur une vraie base Postgres en mémoire (PGlite). **Rien n'est déployé, aucune donnée n'a été copiée.**
+État au 23 déc. 2026.
+
+- **Films : en service sur Neon** (372 fiches copiées et comparées avec Airtable, premier import photo vérifié).
+- **CDthèque : code testé localement, pas encore déployé ni copié.** Voir « Passage de la CDthèque ».
 
 ## Pourquoi
 
@@ -13,7 +16,8 @@ L'offre gratuite d'Airtable s'arrête à 1 000 enregistrements par base (2 par D
 | FILMS, EXEMPLAIRES, AVIS, MEMBRES, ACCES, COMPTEURS | base Airtable « Ma Vidéothèque » | Neon |
 | Genres | table GENRES | noms en clair dans FILMS |
 | Affiches | fichiers Airtable | adresse de l'image TMDb |
-| CDthèque | base Airtable « Ma CDthèque » | inchangé |
+| CDthèque (ARTISTES, ALBUMS, EXEMPLAIRES_MUSIQUE) | base Airtable « Ma CDthèque » | Neon, après l'étape ci-dessous |
+| Pochettes de CD | fichiers Airtable | adresse de l'image (Cover Art Archive ou Deezer) |
 
 - Dans `scaleway/handler.js`, `commeAirtable()` répond dans le format d'Airtable : les écrans et les règles (avis individuels, membre tiré de la session) ne changent pas.
 - Les tables et les colonnes gardent les mêmes noms, lisibles dans le Table Editor de Neon.
@@ -39,6 +43,17 @@ L'offre gratuite d'Airtable s'arrête à 1 000 enregistrements par base (2 par D
 8. **Vérifier** : une recherche de film, un avis, un import photo.
 
 Après la bascule, les modifications faites à la main dans Airtable ne sont plus vues par l'app.
+
+## Passage de la CDthèque
+
+Avec cette version du code, `STOCKAGE=neon` vaut aussi pour les CD : dès le déploiement, l'onglet Musique lit Neon. Il n'y avait que 4 albums le 23 déc., donc pas de bouton de copie : la copie se fait directement en SQL, avec les mêmes identifiants.
+
+1. Ne plus ajouter de CD.
+2. Créer les 3 tables musique dans Neon, y copier les albums, artistes et exemplaires, puis comparer avec Airtable.
+3. Scaleway : sauvegarder le code, remplacer par `scaleway/handler.js`, Deploy.
+4. Vérifier l'onglet Musique, puis ajouter un CD.
+
+Retour arrière : redéployer le code sauvegardé, l'onglet relit alors la base Airtable « Ma CDthèque ».
 
 ## Retour arrière
 
