@@ -469,7 +469,17 @@ function choixCourant(ligne) {
 }
 
 function dejaDansLaListe(ligne) {
-  return lignesImport.some((l) => l !== ligne && l.importer && l.choix === ligne.choix && l.element.media === ligne.element.media && l.support === ligne.support && lignesImport.indexOf(l) < lignesImport.indexOf(ligne));
+  return lignesImport.some((l) => l !== ligne && l.importer && l.choix === ligne.choix && l.element.media === ligne.element.media && l.support === ligne.support && l.n < ligne.n);
+}
+
+// Ordre d'affichage : d'abord ce qui demande une action, à la fin ce qui est déjà dans la collection.
+// Calculé une seule fois, à l'arrivée de la carte : elle ne change pas de place pendant qu'on la corrige.
+function rangCarte(ligne) {
+  const e = ligne.element;
+  if (!e.candidats.length) return 0; // bloquée : titre à corriger
+  if (e.doublonProbable || ligne.doublonListe) return 3;
+  if (e.statut !== "sur" || ligne.supportSuppose || !ligne.importer) return 1; // à vérifier
+  return 2;
 }
 
 function dessinerCartes() {
@@ -488,7 +498,7 @@ function dessinerCartes() {
     else if (c) badges.push(el("span", { class: "badge ok", textContent: e.media === "serie" ? "Nouvelle série" : "Nouveau film" }));
     if (c && ligne.supportSuppose) badges.push(el("span", { class: "badge alerte", textContent: "Support supposé, vérifie" }));
     if (c && c.personneConfirmee) badges.push(el("span", { class: "badge ok", textContent: "Confirmé par le casting" }));
-    if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà plus haut dans la liste" }));
+    if (dejaDansLaListe(ligne)) badges.push(el("span", { class: "badge alerte", textContent: "Déjà dans la liste" }));
 
     const corps = el("div", { class: "corps" },
       el("div", { class: "lu", textContent: (ligne.photo ? "Photo " + ligne.photo + " · " : "") + (e.titreLu ? "Lu : « " + e.titreLu + " »" : "Ajouté à la main") + (e.titreOriginal ? " / " + e.titreOriginal : "") + (e.edition ? " · " + e.edition : "") + (e.coffret ? " · coffret " + e.coffret : "") + (e.personnes && e.personnes.length ? " · " + e.personnes.join(", ") : "") }),
@@ -593,7 +603,7 @@ function blocCorrection(ligne) {
 }
 
 $("btn-ajout-titre").addEventListener("click", () => {
-  lignesImport.unshift({ n: ++compteurLignes, photo: null, element: { titreLu: "", candidats: [], statut: "a_identifier", personnes: [] }, choix: null, support: "DVD", steelbook: false, proprietaire: $("proprietaire").value, importer: false });
+  lignesImport.unshift({ rang: -1, n: ++compteurLignes, photo: null, element: { titreLu: "", candidats: [], statut: "a_identifier", personnes: [] }, choix: null, support: "DVD", steelbook: false, proprietaire: $("proprietaire").value, importer: false });
   dessinerCartes();
   $("cartes").querySelector("input[type=text]").focus();
 });
@@ -614,8 +624,10 @@ function ajouterResultat(r, photo) {
     ligne.importer = (e.media === "film" || e.media === "serie") && !!e.choix && !e.doublonProbable && !e.typeIncertain && e.confianceLecture !== "basse"; // titre deviné : à cocher soi-même
     lignesImport.push(ligne);
     // Les photos se recoupent : un même film + support déjà dans la liste n'est pas recoché.
-    if (dejaDansLaListe(ligne)) ligne.importer = false;
+    if (dejaDansLaListe(ligne)) { ligne.importer = false; ligne.doublonListe = true; }
+    ligne.rang = rangCarte(ligne);
   }
+  lignesImport.sort((a, b) => a.rang - b.rang); // tri stable : l'ordre des photos est gardé dans chaque groupe
 }
 
 // File d'attente : on peut reprendre une photo pendant que la précédente est lue.
@@ -755,12 +767,17 @@ $("btn-importer").addEventListener("click", async () => {
       });
     }
     const ok = choisies.filter((l) => l.resultat && l.resultat.ok).length;
-    message("msg-import", ok + " sur " + choisies.length + " importé(s).", ok === choisies.length);
+    // Import terminé : on ne garde que les cartes qui attendent encore quelque chose.
+    lignesImport = lignesImport.filter((l) => !(l.resultat && l.resultat.ok) && !((l.element.doublonProbable || l.doublonListe) && !l.importer && !l.resultat));
+    const reste = lignesImport.length;
+    message("msg-import", ok + " sur " + choisies.length + " importé(s)." + (reste ? " Il reste " + reste + " carte(s) non importée(s) ci-dessous : corrige-les ou vide la liste." : " La liste est vide."), ok === choisies.length);
+    if (!reste && !fileEnCours && !photosEchouees.length) { photosIncompletes = []; numeroPhoto = 0; dessinerEchecs(); }
   } catch (e) {
     message("msg-import", e.message);
   } finally {
     $("btn-importer").disabled = false;
     dessinerCartes();
+    $("msg-import").scrollIntoView({ block: "center" }); // la liste a raccourci : le bilan doit rester visible
   }
 });
 
