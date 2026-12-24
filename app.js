@@ -782,6 +782,25 @@ $("btn-importer").addEventListener("click", async () => {
 });
 
 // Notes IMDb (admin) : rappelle le serveur par lots de 20 tant qu'il reste des films.
+// Affiches et fiches incomplètes : le serveur ne remplit que les champs vides.
+$("btn-completer").addEventListener("click", async () => {
+  const bouton = $("btn-completer");
+  bouton.disabled = true;
+  message("msg-completer", "Recherche des affiches et des informations manquantes…", true);
+  try {
+    const r = await api("/completer-fiches", { methode: "POST" });
+    const n = r.completees.length;
+    const texte = (n ? n + " fiche(s) complétée(s) : " + r.completees.join(", ") + "." : r.restantes.length ? "Aucune fiche complétée." : "Toutes les fiches sont déjà complètes.")
+      + (r.restantes.length ? " À voir à la main : " + r.restantes.map((f) => f.titre + " (" + f.raison + ")").join(", ") + "." : "")
+      + (r.nonTraitees ? " Il en reste " + r.nonTraitees + " : appuie encore une fois." : "");
+    message("msg-completer", texte, !r.restantes.length && !r.nonTraitees);
+  } catch (e) {
+    message("msg-completer", e.message);
+  } finally {
+    bouton.disabled = false;
+  }
+});
+
 $("btn-notes-imdb").addEventListener("click", async () => {
   const bouton = $("btn-notes-imdb");
   bouton.disabled = true;

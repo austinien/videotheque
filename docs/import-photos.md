@@ -38,6 +38,10 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - Limite de réponse de l'IA : 32 000 jetons par photo (réflexion comprise) et 220 s, 150 titres au plus (le surplus est signalé). Avec l'ancienne limite de 4 000, une étagère bien remplie pouvait être coupée en route (« Réponse illisible d'OpenAI »). Déduit du code et des tests simulés, pas des journaux Scaleway.
 - Premier carton réel (23 déc. 2026, environ 76 boîtiers) : 80 titres lus, 1 signalé non reconnu, 10 141 + 6 304 jetons, soit environ 4 centimes de dollar.
 
+## Compléter les fiches
+
+Bouton « Compléter les affiches manquantes » (`POST /completer-fiches`, admin) : traite les fiches sans affiche ou sans ID TMDb, 40 par appel. Fiche retrouvée par ID TMDb, sinon ID IMDb, sinon même titre et même année. Seuls les champs vides sont remplis ; les cas douteux sont listés à l'écran et laissés tels quels. OpenAI n'est appelé que si le résumé ou les tags manquent.
+
 ## Coûts
 
 - Lecture : modèle `OPENAI_MODELE_VISION` (défaut `gpt-6.1-terra`, 1 $ / 5 $ par million de jetons en entrée / sortie au 19 déc. 2026). Le nombre de jetons de chaque photo s'affiche à l'écran. `OPENAI_EFFORT_VISION` (facultatif, ex. `low`) réduit la réflexion, donc la durée et le coût.
