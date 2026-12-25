@@ -73,6 +73,8 @@ globalThis.fetch = async (input, opts = {}) => {
   if (url.hostname === "api.themoviedb.org") {
     assert.equal(opts.headers.Authorization, "Bearer tmdb-test-secret");
     if (panneTmdb && panneTmdb(url)) return rep(500, {});
+    if (url.pathname === "/3/find/tt0113277") return rep(200, { movie_results: [TMDB[949]], tv_results: [] });
+    if (url.pathname.startsWith("/3/find/")) return rep(200, { movie_results: [], tv_results: [] });
     if (url.pathname === "/3/search/collection")
       return rep(200, { results: url.searchParams.get("query") === "kenshin" ? [{ id: 9001, name: "Kenshin - Saga" }] : [] });
     if (url.pathname === "/3/collection/9001")
@@ -461,4 +463,34 @@ test("import sans fiche TMDb : titre seul, reconnu ensuite par son titre", async
   // une fiche TMDb du même titre n'est pas confondue avec un ajout à la main
   assert.equal(lire(await appel("importer", { elements: [{ titreLibre: "alien", support: "DVD" }] })).resultats[0].statut, "film_et_exemplaire");
   assert.equal((await appel("importer", { elements: [{ titreLibre: " ", support: "DVD" }] })).statusCode, 400);
+});
+
+test("compléter les fiches : champs vides seulement, doublons et doutes laissés", async () => {
+  assert.equal((await appel("completer-fiches", {}, JULIEN)).statusCode, 403);
+  const [parTmdb, parTitre, sansAnnee, doublon, complete] = [1, 2, 3, 4, 5].map(nouvelId);
+  Object.assign(tables.FILMS[ALIEN], { Affiche: [{ url: "x" }] });
+  Object.assign(tables.FILMS, {
+    [parTmdb]: { Titre: "Heat", "ID IMDb": "tt0113277", Synopsis: "Mon texte", "Résumé IA": "Mon résumé", "Tags / ambiance": ["Tendu"], "À vérifier": true },
+    [sansAnnee]: { Titre: "De Palmas Live 2002" },
+    [doublon]: { Titre: "Alien", "Année": 1979 },
+    [parTitre]: { Titre: "Smitty", "Année": 1999 },
+    [complete]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "y" }] },
+  });
+  const avant = structuredClone(tables.FILMS);
+  const r = await appel("completer-fiches", {});
+  assert.equal(r.statusCode, 200, r.body);
+  const { completees, restantes, nonTraitees } = lire(r);
+  assert.deepEqual(completees, ["Heat"]);
+  assert.deepEqual(restantes.map((x) => x.titre).sort(), ["Alien", "De Palmas Live 2002", "Smitty"]);
+  assert.match(restantes.find((x) => x.titre === "Alien").raison, /déjà dans la collection|pas trouvée/);
+  assert.equal(nonTraitees, 0);
+  const heat = tables.FILMS[parTmdb];
+  assert.equal(heat["ID TMDb"], 949);
+  assert.deepEqual(heat.Affiche, [{ url: "https://image.tmdb.org/t/p/w500/heat.jpg" }]);
+  assert.equal(heat["Année"], 1995);
+  assert.equal(heat.Synopsis, "Mon texte");
+  assert.equal(heat["Résumé IA"], "Mon résumé");
+  assert.equal(heat["À vérifier"], true);
+  for (const id of [ALIEN, parTitre, sansAnnee, doublon, complete]) assert.deepEqual(tables.FILMS[id], avant[id]);
+  assert.equal(appelsOpenAI.length, 0);
 });

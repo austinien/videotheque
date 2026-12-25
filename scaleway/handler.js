@@ -109,6 +109,7 @@ async function handle(event) {
     if (route === "chercher-tmdb" && methode === "POST") return json(200, await chercherTmdb(session, lireCorps(event)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
+    if (route === "completer-fiches" && methode === "POST") return json(200, await completerFiches(session));
     if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
     if (route === "chercher-film" && methode === "POST") return json(200, await chercherFilm(session, lireCorps(event)));
     // CDthèque
@@ -1777,6 +1778,33 @@ function validerElement(e) {
   };
 }
 
+// Détails d'un film ou d'une série, présentés avec les mêmes noms de champs. null si l'ID n'existe pas.
+async function detailsTmdb(media, id) {
+  if (media !== "serie") return tmdb(`movie/${id}`, { language: "fr-FR", append_to_response: "credits" });
+  const t = await tmdb(`tv/${id}`, { language: "fr-FR", append_to_response: "credits" });
+  return t && {
+    ...commeFilm(t),
+    runtime: (t.episode_run_time || [])[0] || null,
+    // pas de « réalisateur » pour une série : on garde les créateurs
+    credits: { cast: (t.credits && t.credits.cast) || [], crew: (t.created_by || []).map((c) => ({ job: "Director", name: c.name })) },
+  };
+}
+
+// Champs FILMS tirés de TMDb (sans le titre).
+const champsTmdb = (d) => ({
+  [FF.titreOriginal]: d.original_title,
+  [FF.annee]: anneeDe(d.release_date),
+  [FF.synopsis]: d.overview || undefined,
+  [FF.duree]: d.runtime || undefined,
+  [FF.noteTmdb]: typeof d.vote_average === "number" ? Math.round(d.vote_average * 10) / 10 : undefined,
+  [FF.idTmdb]: d.id,
+  [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
+  [FF.genres]: (d.genres || []).map((g) => g.name),
+  // Texte « Nom 1, Nom 2 » : plus de fiche PERSONNES (offre gratuite limitée à 1 000 enregistrements).
+  [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name).join(", ") || undefined,
+  [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name).join(", ") || undefined,
+});
+
 async function importer(session, corps) {
   exigerAdmin(session);
   if (!Array.isArray(corps.elements) || !corps.elements.length) throw new HttpError(400, "Rien à importer");
@@ -1828,20 +1856,8 @@ async function importer(session, corps) {
       continue;
     }
     try {
-      let d;
-      if (e.media === "serie") {
-        const t = await tmdb(`tv/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
-        if (!t) throw new HttpError(404, "Série introuvable sur TMDb");
-        d = {
-          ...commeFilm(t),
-          runtime: (t.episode_run_time || [])[0] || null,
-          // pas de « réalisateur » pour une série : on garde les créateurs
-          credits: { cast: (t.credits && t.credits.cast) || [], crew: (t.created_by || []).map((c) => ({ job: "Director", name: c.name })) },
-        };
-      } else {
-        d = await tmdb(`movie/${e.tmdbId}`, { language: "fr-FR", append_to_response: "credits" });
-        if (!d) throw new HttpError(404, "Film introuvable sur TMDb");
-      }
+      const d = await detailsTmdb(e.media, e.tmdbId);
+      if (!d) throw new HttpError(404, e.media === "serie" ? "Série introuvable sur TMDb" : "Film introuvable sur TMDb");
       let ia = null;
       if (env("OPENAI_API_KEY")) {
         try {
@@ -1852,17 +1868,7 @@ async function importer(session, corps) {
       }
       const champs = {
         [FF.titre]: d.title,
-        [FF.titreOriginal]: d.original_title,
-        [FF.annee]: anneeDe(d.release_date),
-        [FF.synopsis]: d.overview || undefined,
-        [FF.duree]: d.runtime || undefined,
-        [FF.noteTmdb]: typeof d.vote_average === "number" ? Math.round(d.vote_average * 10) / 10 : undefined,
-        [FF.idTmdb]: d.id,
-        [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
-        [FF.genres]: (d.genres || []).map((g) => g.name),
-        // Texte « Nom 1, Nom 2 » : plus de fiche PERSONNES (offre gratuite limitée à 1 000 enregistrements).
-        [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name).join(", ") || undefined,
-        [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name).join(", ") || undefined,
+        ...champsTmdb(d),
         [FF.tags]: ia ? ia.tags : undefined,
         [FF.resumeIa]: ia ? ia.resume : undefined,
         [FF.aEnrichir]: false,
@@ -1915,6 +1921,71 @@ async function importer(session, corps) {
   }
   if (nouveaux.length) oublier("films:");
   return { resultats };
+}
+
+// =====================================================================
+// ---------- Fiches incomplètes (affiche ou ID TMDb manquants), réservé à l'administrateur ----------
+// =====================================================================
+// POST /completer-fiches : remplit seulement les champs VIDES à partir de TMDb, n'écrase jamais rien.
+// Fiche retrouvée par son ID TMDb, sinon son ID IMDb, sinon le même titre et la même année. Dans le doute, elle est laissée telle quelle.
+const FICHES_LOT = 40;
+
+async function retrouverIdTmdb(f, media) {
+  const imdb = f.fields[FF.idImdb];
+  if (/^tt\d{5,10}$/.test(imdb || "")) {
+    const r = await tmdb(`find/${imdb}`, { external_source: "imdb_id", language: "fr-FR" });
+    const [trouve] = (r && (media === "serie" ? r.tv_results : r.movie_results)) || [];
+    if (trouve) return trouve.id;
+  }
+  const annee = f.fields[FF.annee];
+  if (!annee) return null;
+  const exacts = (await candidatsTmdb(f.fields[FF.titre], annee, { media })).filter((c) => c.similarite === 1 && c.annee === annee);
+  return exacts.length === 1 ? exacts[0].tmdbId : null;
+}
+
+async function completerFiches(session) {
+  exigerAdmin(session);
+  if (!env("TMDB_TOKEN")) throw new HttpError(503, "Jeton TMDb non configuré");
+  const films = await chercherTout(TABLE_FILMS, "");
+  const mediaDe = (f) => (f.fields[FF.type] === TYPE_SERIE ? "serie" : "film");
+  const vide = (v) => v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length);
+  const pris = new Map(films.filter((f) => f.fields[FF.idTmdb]).map((f) => [cleMedia(mediaDe(f), Number(f.fields[FF.idTmdb])), f.id]));
+  const incompletes = films.filter((f) => f.fields[FF.titre] && (vide(f.fields[FF.affiche]) || vide(f.fields[FF.idTmdb])));
+  const majs = [], completees = [], restantes = [];
+  await parLots(incompletes.slice(0, FICHES_LOT), 5, async (f) => {
+    const titre = f.fields[FF.titre], media = mediaDe(f);
+    const laisser = (raison) => restantes.push({ titre, raison });
+    try {
+      const id = Number(f.fields[FF.idTmdb]) || (await retrouverIdTmdb(f, media));
+      if (!id) return laisser("pas trouvée sur TMDb");
+      const cle = cleMedia(media, id);
+      if (pris.has(cle) && pris.get(cle) !== f.id) return laisser("déjà dans la collection sous une autre fiche");
+      pris.set(cle, f.id);
+      const d = await detailsTmdb(media, id);
+      if (!d) return laisser("pas trouvée sur TMDb");
+      const champs = Object.fromEntries(Object.entries(champsTmdb(d)).filter(([c, v]) => vide(f.fields[c]) && !vide(v)));
+      if (env("OPENAI_API_KEY") && (vide(f.fields[FF.resumeIa]) || vide(f.fields[FF.tags]))) {
+        try {
+          const ia = await tagsEtResume(d, media);
+          if (vide(f.fields[FF.resumeIa]) && ia.resume) champs[FF.resumeIa] = ia.resume;
+          if (vide(f.fields[FF.tags]) && ia.tags.length) champs[FF.tags] = ia.tags;
+        } catch (err) {
+          console.error("Tags IA :", err.message);
+        }
+      }
+      if (Object.keys(champs).length) {
+        majs.push({ id: f.id, fields: champs });
+        completees.push(titre);
+      }
+      if (vide(f.fields[FF.affiche]) && !champs[FF.affiche]) laisser("pas d'affiche sur TMDb");
+    } catch (err) {
+      console.error("Fiche", f.id, err.message);
+      laisser("erreur, réessaie plus tard");
+    }
+  });
+  await modifierLot(TABLE_FILMS, majs);
+  if (majs.length) oublier("films:");
+  return { completees, restantes, nonTraitees: Math.max(0, incompletes.length - FICHES_LOT) };
 }
 
 // =====================================================================
