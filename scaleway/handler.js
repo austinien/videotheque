@@ -111,6 +111,8 @@ async function handle(event) {
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
     if (route === "completer-fiches" && methode === "POST") return json(200, await completerFiches(session));
     if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
+    if (route === "foyers" && methode === "GET") return json(200, await foyersPourInterface(session));
+    if (route === "foyers" && methode === "POST") return json(200, await enregistrerFoyer(session, lireCorps(event)));
     if (route === "chercher-film" && methode === "POST") return json(200, await chercherFilm(session, lireCorps(event)));
     // CDthèque
     if (route === "musique-catalogue" && methode === "GET") return json(200, await catalogueMusique());
@@ -202,7 +204,7 @@ const surNeon = () => env("STOCKAGE") === "neon";
 
 // Champs par table : type SQL, et `forme` quand Airtable utilise une liste pour une valeur unique.
 const NEON_TABLES = {
-  MEMBRES: { "Prénom": { sql: "text" } },
+  MEMBRES: { "Prénom": { sql: "text" }, "Foyer": { sql: "text" } },
   FILMS: {
     "Titre": { sql: "text" }, "Titre original": { sql: "text" }, "Année": { sql: "integer" },
     "Affiche": { sql: "text", forme: "image" }, "Synopsis": { sql: "text" }, "Durée": { sql: "integer" },
@@ -253,6 +255,9 @@ const texteSql = (v) => `'${v.replace(/'/g, "''")}'`;
 const colonnesNeon = (table) => Object.entries(NEON_TABLES[table]).filter(([, d]) => d.sql).map(([c]) => c);
 const nouvelIdNeon = () => "recNEON" + crypto.randomBytes(5).toString("hex");
 
+// La colonne Foyer est arrivée après la copie des films : ajoutée au premier enregistrement d'un foyer.
+const COLONNE_FOYER = `alter table "MEMBRES" add column if not exists "Foyer" text`;
+
 function creationTables() {
   const tables = Object.entries(NEON_TABLES).map(([table, champs]) =>
     `create table if not exists ${nomSql(table)} (id text primary key default ('recNEON' || substr(md5(random()::text), 1, 10)), ` +
@@ -260,6 +265,7 @@ function creationTables() {
     `, "Créé le" timestamptz not null default now())`);
   return [
     ...tables,
+    COLONNE_FOYER,
     `create index if not exists exemplaires_film on "EXEMPLAIRES" ("Film")`,
     `create index if not exists exemplaires_musique_album on "EXEMPLAIRES_MUSIQUE" ("Album")`,
     `create unique index if not exists avis_membre_film on "AVIS" ("Membre", "Film")`,
@@ -751,8 +757,8 @@ async function recommander(session, corps) {
 
   // Moteur par défaut : la fonction elle-même (catalogue complet + OpenAI). Make reste en secours (RECO_MOTEUR=make).
   if (env("RECO_MOTEUR") === "make" || !env("OPENAI_API_KEY")) return recommanderViaMake(session, demande);
-  // « NAS aussi » : choix explicite de la personne, sinon DVD / Blu-ray seulement (texte envoyé à l'IA ~2,5× plus long).
-  return recommanderInterne(session, demande, corps.nas === true);
+  // Films du NAS : choix explicite de la personne, sinon DVD / Blu-ray seulement (texte envoyé à l'IA ~2,5× plus long).
+  return recommanderInterne(session, demande, lireFiltres(corps));
 }
 
 async function recommanderViaMake(session, demande) {
@@ -786,26 +792,43 @@ const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags,
 const SUPPORT_NAS = "NAS"; // fichiers du NAS, importés à part : hors des recommandations sauf « NAS aussi »
 const RESUME_NAS_MAX = 160; // fiches sans résumé IA (NAS) : début du synopsis, court pour limiter le coût
 
-// Films du catalogue selon le choix « NAS aussi ».
-// Sans NAS : comme avant (fiches complètes), moins les films qui n'existent qu'en fichier NAS.
-// Avec NAS : on ajoute les films du NAS, même si leur fiche n'a pas encore de tags ni de résumé IA.
-function filmsReco(films, supportsParFilm, inclureNas) {
+// ---------- Filtres « NAS » et « mon foyer » ----------
+// corps.filtres = { nas: true, monFoyer: true } ; seul un vrai booléen compte. Sans précision : NAS masqué, tous les foyers.
+// Le foyer lui-même vient toujours de la session, jamais du navigateur.
+function lireFiltres(corps) {
+  const f = corps.filtres && typeof corps.filtres === "object" ? corps.filtres : {};
+  return { nas: f.nas === true, monFoyer: f.monFoyer === true };
+}
+
+// Un exemplaire passe les filtres ? membresFoyer : Set des membres de mon foyer, ou null = tous les foyers.
+// Sans propriétaire, on ne sait pas chez qui il est : on ne le masque pas.
+const exemplairePasse = (x, filtres, membresFoyer) =>
+  (filtres.nas || x.support !== SUPPORT_NAS) &&
+  (!membresFoyer || !x.proprietaires.length || x.proprietaires.some((id) => membresFoyer.has(id)));
+
+// Un film est visible s'il lui reste un exemplaire. Une fiche sans aucun exemplaire n'est jamais masquée.
+const filmPasse = (exemplaires, filtres, membresFoyer) =>
+  !exemplaires.length || exemplaires.some((x) => exemplairePasse(x, filtres, membresFoyer));
+
+// Les fiches « À enrichir » restent hors des recommandations, sauf celles du NAS quand il est affiché :
+// elles n'ont ni tags ni résumé IA, le synopsis TMDb suffit.
+function filmsReco(films, exParFilm, filtres, membresFoyer) {
   return films.filter((f) => {
-    const supports = supportsParFilm.get(f.id) || [];
-    const aNas = supports.includes(SUPPORT_NAS);
-    const nasSeul = aNas && supports.every((s) => s === SUPPORT_NAS);
-    if (inclureNas) return !f.fields[FF.aEnrichir] || aNas;
-    return !f.fields[FF.aEnrichir] && !nasSeul;
+    const ex = exParFilm.get(f.id) || [];
+    if (!filmPasse(ex, filtres, membresFoyer)) return false;
+    return !f.fields[FF.aEnrichir] || ex.some((x) => x.support === SUPPORT_NAS && exemplairePasse(x, filtres, membresFoyer));
   });
 }
-async function supportsParFilm() {
-  const ex = await chercherTout(TABLE_EXEMPLAIRES, "", [FE.film, FE.support]);
-  const m = new Map();
-  for (const e of ex) for (const fid of e.fields[FE.film] || []) {
-    if (!m.has(fid)) m.set(fid, []);
-    if (e.fields[FE.support]) m.get(fid).push(e.fields[FE.support]);
-  }
-  return m;
+
+// Map(filmId → [{ support, proprietaires: [id de membre] }]), gardée 5 min en cache (vidée par un import).
+async function exemplairesParFilm() {
+  return enCache("films:exemplaires", 5 * 60000, async () => {
+    const m = new Map();
+    for (const e of await chercherTout(TABLE_EXEMPLAIRES, "", [FE.film, FE.support, FE.proprietaire]))
+      for (const fid of e.fields[FE.film] || [])
+        (m.get(fid) || m.set(fid, []).get(fid)).push({ support: e.fields[FE.support] || null, proprietaires: e.fields[FE.proprietaire] || [] });
+    return m;
+  });
 }
 // Notes publiques affichées sur les cartes (null si inconnues).
 const notesPubliques = (x) => ({
@@ -873,18 +896,20 @@ const SCHEMA_RECO = {
   },
 };
 
-async function recommanderInterne(session, demande, inclureNas = false) {
+async function recommanderInterne(session, demande, filtres) {
   const prenom = texteChamp(session.acces.fields[F.prenom]);
   const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
   // Catalogue et genres gardés 5 min en cache (vidé par un import) ; les avis sont toujours relus.
   const debut = Date.now();
-  const [tous, supports, genres, avis] = await Promise.all([
+  const [tous, exParFilm, membresFoyer, genres, avis] = await Promise.all([
     enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `NOT({${FF.aVerifier}})`, champsCatalogue())),
-    enCache("films:supports", 5 * 60000, supportsParFilm),
+    exemplairesParFilm(),
+    membresDeMonFoyer(membreId, filtres),
     enCache("films:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"])),
     chercherTout(TABLE_AVIS, "", Object.values(FA)),
   ]);
-  const films = filmsReco(tous, supports, inclureNas);
+  const films = filmsReco(tous, exParFilm, filtres, membresFoyer);
+  if (!films.length) return { intro: "Aucun film ne passe tes filtres. Change-les dans « Filtres », en haut de la page.", films: [] };
   const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
   const genresDe = (f) => (f.fields[FF.genres] || []).map((id) => nomGenre.get(id)).filter(Boolean);
   const avisParFilm = new Map();
@@ -983,12 +1008,12 @@ ${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des 
   }
   const noms = (liste) => liste.map((x) => (ID_REC.test(x) ? nomPersonne.get(x) : x)).filter(Boolean);
 
-  const [famille, proprietaires] = await Promise.all([avisFamilleDe(avis, choix.map((c) => c.id), membreId), proprietairesDe(details)]);
+  const [famille, proprietaires] = await Promise.all([avisFamilleDe(avis, choix.map((c) => c.id), membreId), proprietairesDe(details, filtres, membresFoyer)]);
 
   // Journal Scaleway : où part le temps (jamais la demande ni les avis).
   const u = usage || {};
   console.log(
-    `Reco${inclureNas ? " (NAS aussi)" : ""} : lecture ${avantIa - debut} ms, IA ${apresIa - avantIa} ms, cartes ${Date.now() - apresIa} ms, ${candidats.length} films, ` +
+    `Reco${filtres.nas ? " (NAS aussi)" : ""}${membresFoyer ? " (mon foyer)" : ""} : lecture ${avantIa - debut} ms, IA ${apresIa - avantIa} ms, cartes ${Date.now() - apresIa} ms, ${candidats.length} films, ` +
     `jetons ${u.input_tokens ?? "?"} dont ${(u.input_tokens_details || {}).cached_tokens ?? 0} en cache, sortie ${u.output_tokens ?? "?"} dont ${(u.output_tokens_details || {}).reasoning_tokens ?? 0} de réflexion`
   );
 
@@ -1092,9 +1117,10 @@ async function listeMembres() {
 }
 
 // fiches : enregistrements FILMS lus avec le champ EXEMPLAIRES.
-// Renvoie une fonction filmId → [{ support, proprietaires: [prénom] }], sans les exemplaires dont le propriétaire est vide.
+// Renvoie une fonction filmId → [{ support, proprietaires: [prénom] }], sans les exemplaires dont le propriétaire est vide
+// ni ceux que les filtres masquent.
 // Une panne ici ne doit pas empêcher d'afficher les films.
-async function proprietairesDe(fiches) {
+async function proprietairesDe(fiches, filtres, membresFoyer) {
   const ids = [...new Set(fiches.flatMap((f) => f.fields[FF.exemplaires] || []))];
   if (!ids.length) return () => [];
   try {
@@ -1103,7 +1129,9 @@ async function proprietairesDe(fiches) {
       listeMembres(),
     ]);
     const prenomDe = new Map(membres.map((m) => [m.id, m.prenom]));
-    const exParId = new Map(exemplaires.map((x) => [x.id, {
+    const visibles = exemplaires.filter((x) =>
+      exemplairePasse({ support: x.fields[FE.support], proprietaires: x.fields[FE.proprietaire] || [] }, filtres, membresFoyer));
+    const exParId = new Map(visibles.map((x) => [x.id, {
       support: x.fields[FE.support] || null,
       proprietaires: (x.fields[FE.proprietaire] || []).map((id) => prenomDe.get(id)).filter(Boolean),
     }]));
@@ -1113,6 +1141,54 @@ async function proprietairesDe(fiches) {
     console.error("Propriétaires illisibles :", e.message);
     return () => [];
   }
+}
+
+// ---------- Foyers (MEMBRES.Foyer, texte libre : « Maison », « Paris »…) ----------
+// GET  /foyers                    → { monFoyer, membres? } ; membres (avec leur foyer) seulement pour l'administrateur
+// POST /foyers { membre, foyer }  → enregistre le foyer d'un membre (administrateur), "" pour l'enlever
+// Deux membres sont dans le même foyer si le nom est le même, sans tenir compte des majuscules ni des accents.
+const FOYER_MAX = 40;
+const cleFoyer = (nom) => sansAccents(nom).trim();
+
+// Map(membreId → nom du foyer). Tant que la colonne Foyer n'existe pas, personne n'a de foyer.
+async function foyersDesMembres() {
+  return enCache("foyers", 60000, async () => {
+    try {
+      const membres = await chercherTout(TABLE_MEMBRES, "", ["Foyer"]);
+      return new Map(membres.map((m) => [m.id, texteChamp(m.fields.Foyer).trim()]).filter(([, nom]) => nom));
+    } catch (e) {
+      console.error("Foyers illisibles :", e.message);
+      return new Map();
+    }
+  });
+}
+
+// Set des membres de mon foyer si « mon foyer » est demandé, sinon null (= tous les foyers, aussi si je n'en ai pas).
+async function membresDeMonFoyer(membreId, filtres) {
+  if (!filtres.monFoyer) return null;
+  const foyers = await foyersDesMembres();
+  if (!foyers.has(membreId)) return null;
+  const mien = cleFoyer(foyers.get(membreId));
+  return new Set([...foyers].filter(([, nom]) => cleFoyer(nom) === mien).map(([id]) => id));
+}
+
+async function foyersPourInterface(session) {
+  const foyers = await foyersDesMembres();
+  const reponse = { monFoyer: foyers.get(texteChamp(session.acces.fields["Membre"])) || null };
+  if (session.acces.fields[F.admin]) reponse.membres = (await listeMembres()).map((m) => ({ ...m, foyer: foyers.get(m.id) || "" }));
+  return reponse;
+}
+
+async function enregistrerFoyer(session, corps) {
+  exigerAdmin(session);
+  if (!surNeon()) throw new HttpError(409, "Les foyers demandent la base Neon");
+  const foyer = typeof corps.foyer === "string" ? corps.foyer.trim().replace(/\s+/g, " ") : null;
+  if (foyer === null || foyer.length > FOYER_MAX) throw new HttpError(400, `Nom de foyer invalide (${FOYER_MAX} caractères maximum)`);
+  if (!(await listeMembres()).some((m) => m.id === corps.membre)) throw new HttpError(400, "Membre inconnu");
+  await neon([[COLONNE_FOYER]]);
+  await modifier(TABLE_MEMBRES, corps.membre, { Foyer: foyer });
+  oublier("foyers");
+  return foyersPourInterface(session);
 }
 
 function dateValide(v) {
@@ -1157,29 +1233,37 @@ async function chercherFilm(session, corps) {
   const membreId = membreDeSession(session);
   const q = typeof corps.q === "string" ? sansAccents(corps.q.trim()).slice(0, 100) : "";
   if (q.length < 2) throw new HttpError(400, "Tape au moins 2 lettres du titre");
-  const films = await chercherTout(TABLE_FILMS, "", [FF.titre, FF.titreOriginal, FF.annee, FF.type, FF.noteImdb, FF.noteTmdb]);
+  // Sans « filtres » (ancienne interface, ou « Afficher quand même »), toute la collection est cherchée.
+  const filtres = corps.filtres ? lireFiltres(corps) : { nas: true, monFoyer: false };
+  const [exParFilm, membresFoyer, films] = await Promise.all([
+    corps.filtres ? exemplairesParFilm() : new Map(),
+    membresDeMonFoyer(membreId, filtres),
+    chercherTout(TABLE_FILMS, "", [FF.titre, FF.titreOriginal, FF.annee, FF.type, FF.noteImdb, FF.noteTmdb]),
+  ]);
   const score = (f) => {
     const t = sansAccents(f.fields[FF.titre] || ""), o = sansAccents(f.fields[FF.titreOriginal] || "");
     if (t === q || o === q) return 3;
     if (t.startsWith(q) || o.startsWith(q)) return 2;
     return t.includes(q) || o.includes(q) ? 1 : 0;
   };
-  const trouves = films
-    .map((f) => [score(f), f])
-    .filter(([s]) => s > 0)
+  const correspondent = films.map((f) => [score(f), f]).filter(([s]) => s > 0);
+  const visibles = correspondent.filter(([, f]) => filmPasse(exParFilm.get(f.id) || [], filtres, membresFoyer));
+  const masques = correspondent.length - visibles.length;
+  const trouves = visibles
     .sort((a, b) => b[0] - a[0] || String(a[1].fields[FF.titre]).localeCompare(String(b[1].fields[FF.titre]), "fr"))
     .slice(0, RECHERCHE_MAX)
     .map(([, f]) => f);
-  if (!trouves.length) return { films: [] };
+  if (!trouves.length) return { films: [], masques };
   const ids = trouves.map((f) => f.id);
   const [details, tousLesAvis] = await Promise.all([chercherParIds(TABLE_FILMS, ids, [FF.affiche, FF.exemplaires]), chercherTout(TABLE_AVIS, "", Object.values(FA))]);
   const avis = await avisDuMembre(membreId, ids, tousLesAvis);
-  const [famille, proprietaires] = await Promise.all([avisFamilleDe(tousLesAvis, ids, membreId), proprietairesDe(details)]);
+  const [famille, proprietaires] = await Promise.all([avisFamilleDe(tousLesAvis, ids, membreId), proprietairesDe(details, filtres, membresFoyer)]);
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
     return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
   }));
   return {
+    masques,
     films: trouves.map((f) => ({
       id: f.id,
       titre: f.fields[FF.titre] || "",
@@ -1946,7 +2030,8 @@ async function importer(session, corps) {
     console.error("Import EXEMPLAIRES", err.message);
     for (const { e, k } of prets) resultats[k] = { tmdbId: e.tmdbId, statut: "erreur", message: "Erreur d'import" };
   }
-  if (nouveaux.length) oublier("films:");
+  // Un exemplaire de plus change aussi ce que les filtres montrent, même sans nouvelle fiche.
+  if (nouveaux.length || resultats.some((r) => r && r.exemplaireId)) oublier("films:");
   return { resultats };
 }
 

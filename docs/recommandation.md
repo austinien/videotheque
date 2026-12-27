@@ -49,15 +49,6 @@ Corrections (**en service** : environ 8 secondes mesurées par Thomas au lieu d'
 - le catalogue et les règles de choix sont les mêmes : aucun film ni résumé n'est retiré ;
 - une ligne « Reco : lecture … ms, IA … ms » dans les journaux Scaleway, sans la demande ni les avis.
 
-## Films du NAS : choix « NAS aussi » (27 déc. 2026)
+## Films du NAS et foyers
 
-Statut : **code testé localement** (tests automatisés, Airtable, Neon et OpenAI simulés). **Rien n'est déployé.**
-
-Les 1 415 films importés depuis le NAS (exemplaire au support « NAS », case « À enrichir » cochée) n'ont pas de tags ni de résumé IA. Choix de Thomas : par défaut la recommandation reste sur les DVD / Blu-ray, et une case sous la demande ajoute les films du NAS.
-
-- **Case décochée (défaut)** : mêmes films qu'avant (ni « À enrichir » ni « À vérifier »), moins ceux qui n'ont **que** des exemplaires « NAS ». Un film en DVD et sur le NAS reste proposé.
-- **Case « Chercher aussi dans les films du NAS »** : on ajoute tous les films qui ont un exemplaire « NAS ». Sans résumé IA, la ligne envoyée à l'IA prend le début du Synopsis TMDb (160 caractères) pour limiter le coût.
-- Le serveur n'accepte que `nas: true` (booléen) ; tout autre valeur = défaut. Quotas inchangés : une demande « NAS aussi » compte pour une demande.
-- Coût : environ 700 lignes de catalogue par défaut, environ 2 100 avec le NAS, soit un texte envoyé à l'IA environ 2,5 fois plus long.
-
-Déploiement : remplacer le code Scaleway par `scaleway/handler.js` (après sauvegarde), puis fusionner la PR pour l'interface. Sans déploiement Scaleway, la case n'a pas d'effet (l'ancien code ignore `nas`).
+La recommandation reste sur les DVD / Blu-ray par défaut. Les filtres « NAS » et « mon foyer » sont décrits dans [filtres-foyers.md](filtres-foyers.md).

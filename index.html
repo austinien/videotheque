@@ -46,6 +46,15 @@
     </nav>
 
    <div id="vue-films" role="tabpanel" aria-labelledby="onglet-films">
+    <details class="panneau filtres-films">
+      <summary><span>🔎 Filtres <span id="resume-filtres" class="sous-titre"></span></span></summary>
+      <label class="option-filtre"><input type="checkbox" id="filtre-nas"> Afficher les films du NAS</label>
+      <p class="sous-titre">Avec le NAS, une recommandation est plus longue et coûte environ 3 fois plus.</p>
+      <div id="bloc-filtre-foyer" hidden>
+        <label class="option-filtre"><input type="checkbox" id="filtre-foyer"> <span id="libelle-filtre-foyer"></span></label>
+        <p class="sous-titre">Masque ce qui appartient seulement aux autres foyers.</p>
+      </div>
+    </details>
     <section class="panneau">
       <label for="demande">Que veux-tu regarder ?</label>
       <div class="zone-demande">
@@ -53,7 +62,6 @@
         <button type="button" id="btn-micro" class="micro" title="Dicter ma demande" aria-label="Dicter ma demande" aria-pressed="false" hidden>🎤</button>
       </div>
       <div id="msg-micro" class="message" role="status"></div>
-      <label class="option-nas"><input type="checkbox" id="nas-aussi"> Chercher aussi dans les films du NAS <span class="sous-titre">(plus long et environ 3 fois plus cher)</span></label>
 
       <button id="chercher">✨ Trouve-moi un film</button>
       <div id="chargement" hidden>Je cherche dans la vidéothèque…</div>
@@ -144,6 +152,14 @@
 
     <details class="panneau">
       <summary>⚙️ Mon compte</summary>
+      <div id="bloc-foyers" hidden>
+        <h2>🏠 Foyers</h2>
+        <p class="sous-titre">Donne le même nom de foyer aux personnes qui vivent ensemble. Un DVD est dans le foyer de son propriétaire.</p>
+        <div id="lignes-foyers"></div>
+        <datalist id="noms-foyers"></datalist>
+        <button id="btn-foyers" class="secondaire" type="button">Enregistrer les foyers</button>
+        <div id="msg-foyers" class="message" role="status"></div>
+      </div>
       <div class="boutons-bas">
         <button id="btn-deconnexion" class="secondaire">Se déconnecter</button>
         <button id="btn-deconnexion-partout" class="discret">Déconnecter tous mes appareils</button>

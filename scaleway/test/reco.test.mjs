@@ -436,14 +436,64 @@ test("NAS : exclu par défaut, ajouté avec « NAS aussi » (synopsis raccourci 
   assert.ok(consigne.includes(HEAT), "un film en DVD et en NAS reste proposé");
   assert.deepEqual(r.films.map((f) => f.id), [HEAT]);
 
-  r = lire(await appel("recommandation", { jeton, corps: { demande: "un film d'action", nas: true } }));
+  r = lire(await appel("recommandation", { jeton, corps: { demande: "un film d'action", filtres: { nas: true } } }));
   consigne = appelsOpenAI.at(-1).input[0].content[0].text;
   assert.ok(consigne.includes(NAS_SEUL) && consigne.includes(NAS_VIEUX));
   const ligne = consigne.split("\n").find((l) => l.startsWith(NAS_SEUL));
   assert.ok(ligne.includes("Un synopsis TMDb") && ligne.length < 300, "synopsis tronqué : " + ligne.length);
   assert.deepEqual(r.films.map((f) => f.id), [NAS_SEUL, HEAT]);
 
+  assert.deepEqual(r.films.map((f) => f.exemplaires), [[], []]); // aucun propriétaire renseigné ici
+
   // « nas » doit être exactement true
-  await appel("recommandation", { jeton, corps: { demande: "un film d'action", nas: "oui" } });
+  await appel("recommandation", { jeton, corps: { demande: "un film d'action", filtres: { nas: "oui" } } });
   assert.ok(!appelsOpenAI.at(-1).input[0].content[0].text.includes(NAS_SEUL));
+});
+
+test("filtres : mon foyer vient de la session, le NAS reste masqué sans la case", async () => {
+  tables.MEMBRES[M_TOM].Foyer = "Maison";
+  tables.MEMBRES[M_JULIEN].Foyer = "Paris";
+  tables.EXEMPLAIRES = {
+    [ID("e1")]: { Film: [HEAT], Support: "DVD", "Propriétaire": [M_JULIEN] },
+    [ID("e2")]: { Film: [HEAT], Support: "NAS", "Propriétaire": [M_TOM] },
+    [ID("e3")]: { Film: [MADMAX], Support: "DVD", "Propriétaire": [M_TOM] },
+  };
+  tables.FILMS[HEAT].EXEMPLAIRES = [ID("e1"), ID("e2")];
+  const consigne = async (qui, filtres) => {
+    reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "r" }] };
+    const r = lire(await appel("recommandation", { jeton: jetonPour(qui), corps: { demande: "un film d'action", filtres } }));
+    return { texte: appelsOpenAI.at(-1).input[0].content[0].text, films: r.films };
+  };
+  let r = await consigne(TOM, { monFoyer: true });
+  assert.ok(!r.texte.includes(HEAT) && r.texte.includes(MADMAX), "Tom : son Heat n'est que sur le NAS");
+  r = await consigne(TOM, { monFoyer: true, nas: true });
+  assert.deepEqual(r.films[0].exemplaires, [{ support: "NAS", proprietaires: ["Tom"] }]);
+  r = await consigne(JULIEN, { monFoyer: true, nas: true, foyer: "Maison" });
+  assert.ok(r.texte.includes(HEAT) && !r.texte.includes(MADMAX), "le foyer envoyé par le navigateur est ignoré");
+  assert.deepEqual(r.films[0].exemplaires, [{ support: "DVD", proprietaires: ["Julien"] }]);
+  r = await consigne(TOM, {});
+  assert.deepEqual(r.films[0].exemplaires, [{ support: "DVD", proprietaires: ["Julien"] }], "copie NAS masquée sur la carte");
+
+  // Sans foyer, le filtre ne masque rien.
+  _interne.viderCache();
+  delete tables.MEMBRES[M_TOM].Foyer;
+  r = await consigne(TOM, { monFoyer: true });
+  assert.ok(r.texte.includes(HEAT) && r.texte.includes(MADMAX));
+});
+
+test("filtres : tout est masqué, message clair sans appeler l'IA", async () => {
+  for (const f of Object.keys(tables.FILMS)) if (f !== NAS_SEUL) delete tables.FILMS[f];
+  const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } }));
+  assert.match(r.intro, /tes filtres/);
+  assert.deepEqual([r.films, appelsOpenAI.length], [[], 0]);
+});
+
+test("chercher-film : films masqués comptés, et trouvés sans filtre", async () => {
+  const chercher = async (corps) => lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps }));
+  let r = await chercher({ q: "nas", filtres: {} });
+  assert.deepEqual([r.films.length, r.masques], [0, 2]);
+  r = await chercher({ q: "nas", filtres: { nas: true } });
+  assert.deepEqual([r.films.length, r.masques], [2, 0]);
+  r = await chercher({ q: "nas" });
+  assert.deepEqual([r.films.length, r.masques], [2, 0]);
 });
