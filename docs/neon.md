@@ -33,7 +33,7 @@ Retour arrière : redéployer le code sauvegardé. **Il a besoin de `STOCKAGE`, 
 ## Limites connues
 
 - Offre gratuite : 1 Go, 100 heures-CU de calcul et 5 Go de trafic par mois. Limites à jour : <https://neon.com/docs/introduction/plans>.
-- Neon ne garde que 6 h d'historique : il faut une sauvegarde ailleurs.
+- L'offre gratuite de Neon ne garde que 6 h d'historique. La sauvegarde quotidienne vers le NAS est décrite dans [sauvegarde.md](sauvegarde.md).
 
 ## Tests
 
