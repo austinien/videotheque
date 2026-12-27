@@ -424,13 +424,14 @@ test("import sans fiche TMDb : titre seul, reconnu ensuite par son titre", async
 test("compléter les fiches : champs vides seulement, doublons et doutes laissés", async () => {
   assert.equal((await appel("completer-fiches", {}, JULIEN)).statusCode, 403);
   const [parTmdb, parTitre, sansAnnee, doublon, complete] = [1, 2, 3, 4, 5].map(nouvelId);
-  Object.assign(tables.FILMS[ALIEN], { Affiche: [{ url: "x" }] });
+  const ia = { "Résumé IA": "Déjà là", "Tags / ambiance": ["Tendu"] }; // complètes côté IA : pas d'appel OpenAI ici
+  Object.assign(tables.FILMS[ALIEN], { Affiche: [{ url: "x" }], ...ia });
   Object.assign(tables.FILMS, {
     [parTmdb]: { Titre: "Heat", "ID IMDb": "tt0113277", Synopsis: "Mon texte", "Résumé IA": "Mon résumé", "Tags / ambiance": ["Tendu"], "À vérifier": true },
     [sansAnnee]: { Titre: "De Palmas Live 2002" },
     [doublon]: { Titre: "Alien", "Année": 1979 },
     [parTitre]: { Titre: "Smitty", "Année": 1999 },
-    [complete]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "y" }] },
+    [complete]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "y" }], ...ia },
   });
   const avant = structuredClone(tables.FILMS);
   const r = await appel("completer-fiches", {});
@@ -449,4 +450,34 @@ test("compléter les fiches : champs vides seulement, doublons et doutes laissé
   assert.equal(heat["À vérifier"], true);
   for (const id of [ALIEN, parTitre, sansAnnee, doublon, complete]) assert.deepEqual(tables.FILMS[id], avant[id]);
   assert.equal(appelsOpenAI.length, 0);
+});
+
+test("compléter les fiches : tags et résumé IA des fiches déjà reliées à TMDb, sans rien écraser", async () => {
+  const [heat, crash] = [1, 2].map(nouvelId);
+  Object.assign(tables.FILMS, {
+    [heat]: { Titre: "Heat", "ID TMDb": 949, Affiche: [{ url: "h" }], Synopsis: "Mon texte", "Tags / ambiance": ["Drôle"] },
+    [crash]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "c" }] }, // absent de TMDb : reste incomplète
+  });
+  const r = lire(await appel("completer-fiches", {}));
+  assert.deepEqual(r.completees, ["Heat"]);
+  assert.deepEqual(r.restantes.map((x) => x.titre).sort(), ["Crash", "alien"]);
+  assert.equal(r.nonTraitees, 0);
+  assert.equal(r.decalage, 2); // alien et Crash, sautées au prochain appel
+  assert.equal(r.arret, null);
+  assert.equal(appelsOpenAI.length, 1);
+  assert.equal(tables.FILMS[heat]["Résumé IA"], "Un duel entre un flic et un braqueur.");
+  assert.deepEqual(tables.FILMS[heat]["Tags / ambiance"], ["Drôle"]);
+  assert.equal(tables.FILMS[heat].Synopsis, "Mon texte");
+
+  // le décalage saute les fiches déjà vues
+  const fin = lire(await appel("completer-fiches", { decalage: 2 }));
+  assert.deepEqual([fin.completees, fin.restantes, fin.nonTraitees, fin.decalage], [[], [], 0, 2]);
+  assert.equal((await appel("completer-fiches", { decalage: -1 })).statusCode, 400);
+
+  // OpenAI sans crédit : arrêt annoncé, rien d'écrit
+  delete tables.FILMS[heat]["Résumé IA"];
+  panneOpenAI = (rep) => rep(429, { error: { code: "insufficient_quota" } });
+  const panne = lire(await appel("completer-fiches", {}));
+  assert.match(panne.arret, /quota ou crédit/);
+  assert.equal(tables.FILMS[heat]["Résumé IA"], undefined);
 });

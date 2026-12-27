@@ -97,7 +97,7 @@ async function handle(event) {
     if (route === "chercher-tmdb" && methode === "POST") return json(200, await chercherTmdb(session, lireCorps(event)));
     if (route === "importer" && methode === "POST") return json(200, await importer(session, lireCorps(event, 32768)));
     if (route === "avis" && methode === "POST") return json(200, await enregistrerAvis(session, lireCorps(event)));
-    if (route === "completer-fiches" && methode === "POST") return json(200, await completerFiches(session));
+    if (route === "completer-fiches" && methode === "POST") return json(200, await completerFiches(session, lireCorps(event)));
     if (route === "notes-imdb" && methode === "POST") return json(200, await mettreAJourNotes(session));
     if (route === "foyers" && methode === "GET") return json(200, await foyersPourInterface(session));
     if (route === "foyers" && methode === "POST") return json(200, await enregistrerFoyer(session, lireCorps(event)));
@@ -1825,8 +1825,10 @@ async function importer(session, corps) {
 // =====================================================================
 // ---------- Fiches incomplètes (affiche ou ID TMDb manquants), réservé à l'administrateur ----------
 // =====================================================================
-// POST /completer-fiches : remplit seulement les champs VIDES à partir de TMDb, n'écrase jamais rien.
+// POST /completer-fiches { decalage? } : remplit seulement les champs VIDES à partir de TMDb, n'écrase jamais rien.
 // Fiche retrouvée par son ID TMDb, sinon son ID IMDb, sinon le même titre et la même année. Dans le doute, elle est laissée telle quelle.
+// Avec une clé OpenAI, les fiches déjà reliées à TMDb mais sans tags ou sans résumé IA sont aussi traitées (environ 1 centime pour 40).
+// L'interface rappelle la route tant qu'il en reste ; decalage = fiches déjà vues mais restées incomplètes, sautées au tour suivant.
 const FICHES_LOT = 40;
 
 async function retrouverIdTmdb(f, media) {
@@ -1842,16 +1844,26 @@ async function retrouverIdTmdb(f, media) {
   return exacts.length === 1 ? exacts[0].tmdbId : null;
 }
 
-async function completerFiches(session) {
+async function completerFiches(session, corps = {}) {
   exigerAdmin(session);
+  const decalage = corps.decalage === undefined ? 0 : corps.decalage;
+  if (!Number.isInteger(decalage) || decalage < 0) throw new HttpError(400, "Décalage invalide");
   if (!env("TMDB_TOKEN")) throw new HttpError(503, "Jeton TMDb non configuré");
   const films = await chercherTout(TABLE_FILMS, "");
   const mediaDe = (f) => (f.fields[FF.type] === TYPE_SERIE ? "serie" : "film");
   const vide = (v) => v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length);
   const pris = new Map(films.filter((f) => f.fields[FF.idTmdb]).map((f) => [cleMedia(mediaDe(f), Number(f.fields[FF.idTmdb])), f.id]));
-  const incompletes = films.filter((f) => f.fields[FF.titre] && (vide(f.fields[FF.affiche]) || vide(f.fields[FF.idTmdb])));
+  const ia = Boolean(env("OPENAI_API_KEY"));
+  const sansIa = (f) => vide(f.fields[FF.resumeIa]) || vide(f.fields[FF.tags]);
+  // Ordre fixe (affiche ou ID manquants d'abord) pour que le décalage saute bien les mêmes fiches d'un appel à l'autre.
+  const rang = (f) => (vide(f.fields[FF.affiche]) || vide(f.fields[FF.idTmdb]) ? 0 : 1);
+  const incompletes = films
+    .filter((f) => f.fields[FF.titre] && (vide(f.fields[FF.affiche]) || vide(f.fields[FF.idTmdb]) || (ia && sansIa(f))))
+    .sort((a, b) => rang(a) - rang(b) || String(a.id).localeCompare(String(b.id)));
+  const lot = incompletes.slice(decalage, decalage + FICHES_LOT);
   const majs = [], completees = [], restantes = [];
-  await parLots(incompletes.slice(0, FICHES_LOT), 5, async (f) => {
+  let arret = null; // OpenAI à court de crédit ou saturé : inutile de continuer
+  await parLots(lot, 5, async (f) => {
     const titre = f.fields[FF.titre], media = mediaDe(f);
     const laisser = (raison) => restantes.push({ titre, raison });
     try {
@@ -1863,13 +1875,14 @@ async function completerFiches(session) {
       const d = await detailsTmdb(media, id);
       if (!d) return laisser("pas trouvée sur TMDb");
       const champs = Object.fromEntries(Object.entries(champsTmdb(d)).filter(([c, v]) => vide(f.fields[c]) && !vide(v)));
-      if (env("OPENAI_API_KEY") && (vide(f.fields[FF.resumeIa]) || vide(f.fields[FF.tags]))) {
+      if (ia && !arret && sansIa(f)) {
         try {
-          const ia = await tagsEtResume(d, media);
-          if (vide(f.fields[FF.resumeIa]) && ia.resume) champs[FF.resumeIa] = ia.resume;
-          if (vide(f.fields[FF.tags]) && ia.tags.length) champs[FF.tags] = ia.tags;
+          const r = await tagsEtResume(d, media);
+          if (vide(f.fields[FF.resumeIa]) && r.resume) champs[FF.resumeIa] = r.resume;
+          if (vide(f.fields[FF.tags]) && r.tags.length) champs[FF.tags] = r.tags;
         } catch (err) {
           console.error("Tags IA :", err.message);
+          if (err instanceof HttpError && err.status >= 500) arret = err.message;
         }
       }
       if (Object.keys(champs).length) {
@@ -1884,7 +1897,19 @@ async function completerFiches(session) {
   });
   await modifierLot(TABLE_FILMS, majs);
   if (majs.length) oublier("films:");
-  return { completees, restantes, nonTraitees: Math.max(0, incompletes.length - FICHES_LOT) };
+  // Toute fiche du lot qui n'a pas reçu tout ce qui lui manquait reste dans la liste : le prochain appel la saute.
+  const majParId = new Map(majs.map((m) => [m.id, m.fields]));
+  const encoreIncomplete = (f) => {
+    const c = { ...f.fields, ...(majParId.get(f.id) || {}) };
+    return vide(c[FF.affiche]) || vide(c[FF.idTmdb]) || (ia && sansIa({ fields: c }));
+  };
+  return {
+    completees,
+    restantes,
+    nonTraitees: Math.max(0, incompletes.length - decalage - lot.length),
+    decalage: decalage + lot.filter(encoreIncomplete).length,
+    arret,
+  };
 }
 
 // =====================================================================
