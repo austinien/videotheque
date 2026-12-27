@@ -1,6 +1,6 @@
 # Sauvegarde automatique de la base
 
-Statut : **script testé avec un faux serveur Neon et une vraie base Postgres** (sauvegarde, restauration, NAS éteint, panne de Neon). La mise en place sur le PC et la tâche planifiée restent à vérifier sous Windows.
+Statut : **en place depuis le 28 déc. 2026.** La première sauvegarde du PC a été restaurée dans une base Postgres vide : les fiches, les exemplaires et les avis comparés sont identiques à ceux de Neon. Le premier passage de la tâche planifiée reste à vérifier.
 
 Chaque jour à 13 h, ou dès que le PC est rallumé et la session ouverte, le PC télécharge toute la base Neon et la range à deux endroits :
 
