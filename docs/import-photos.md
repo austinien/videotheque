@@ -3,7 +3,7 @@
 Statut au 20 déc. 2026 : **déployé et utilisé en réel.**
 
 - 19 déc. : clé OpenAI dédiée `videotheque-api` (Restricted, Responses en écriture seule, plafond strict 3 $/mois, 360 jours) et jeton TMDb v4 dans les secrets Scaleway `OPENAI_API_KEY` / `TMDB_TOKEN` ; fonction déployée (timeout 300 s) ; PR 2, 3, 4 et 6 fusionnées.
-- Premier essai réel (3 DVD) vérifié dans Airtable : fiches complètes, GENRES et PERSONNES créés automatiquement par `typecast`, exemplaires liés. Puis import des 8 photos du premier lot : 81 films et 81 exemplaires DVD.
+- Premier essai réel (3 DVD) vérifié : fiches complètes, exemplaires liés. Puis import des 8 photos du premier lot : 81 films et 81 exemplaires DVD.
 - Séries (PR 6, champ `Type`) déployées après cet import : **aucune série importée à ce jour**. Les séries du premier lot (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente, Il était une fois… les Amériques) restent à importer.
 - Contrôle a posteriori : deux fiches semblent mal identifiées et sont à corriger à la main ou à réimporter — « Il était une fois en Amérique » (film de Leone, ID 311) pour le boîtier de la série animée « Il était une fois… les Amériques », et « Frankenstein » (ID 1062722, version 2025) pour un DVD sans doute plus ancien.
 
@@ -11,7 +11,7 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 
 ## Fonctionnement
 
-| Étape | Route | Écrit dans Airtable ? |
+| Étape | Route | Écrit dans la base ? |
 |---|---|---|
 | Lecture d'une photo | `POST /analyser-photo` `{image}` | Non (seulement le compteur de quota) |
 | Validation | écran « Ajouter des films », dans l'app | Non |
@@ -22,13 +22,13 @@ Aucun secret ne doit être collé dans ce dépôt (public) ni dans le chat.
 - Pour chaque titre lu, le serveur cherche 3 candidats TMDb (titre + année, puis sans année, et titre original s'il est écrit sur le boîtier) et indique si l'ID TMDb est déjà dans FILMS, avec les supports des exemplaires existants.
 - Les noms lus sur le boîtier (« de David Cronenberg », « Leslie Howard, Bette Davis ») sont cherchés dans TMDb : un candidat de leur filmographie est remonté et marqué « Confirmé par le casting ». C'est ce qui départage les homonymes et les remakes (Crash, L'Emprise, Dracula…).
 - La consigne de lecture a été réglée sur les 8 photos réelles du 19 déc. 2026 : piles couchées et tranches à l'envers, compilations à plusieurs films (Movie Power, coffret Noël 4 DVD, Spécial hits comédies), séries en volumes comptées une fois (Le Tour du monde en 80 jours, Lady Oscar, Alfred Hitchcock présente), disques « DVD 1 / DVD 2 » d'un même film, mentions « Version longue », « Édition spéciale » reprises dans Édition.
-- À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché : le scénario Make d'enrichissement n'est pas utilisé pour ces films et n'est pas modifié.
+- À l'import, le serveur relit TMDb lui-même (pas de confiance dans les données du navigateur) et remplit : Titre, Titre original, Année, Affiche, Synopsis, Durée, Note TMDb /10, ID TMDb, Genres, Réalisateurs, 5 Acteurs principaux, Tags / ambiance (uniquement la liste autorisée), Résumé IA. « À enrichir » reste décoché.
 - Doublons : un film est reconnu par son ID TMDb. Si un exemplaire du même support existe déjà, l'import est refusé ; un deuxième clic confirme que c'est un 2e exemplaire.
-- Propriétaire : champ « Propriétaire » d'EXEMPLAIRES (lien vers MEMBRES, créé dans Airtable le 22 déc. 2026). À l'import, la personne connectée est proposée pour tout le lot, et chaque carte peut avoir un autre propriétaire. Le serveur refuse un identifiant absent de MEMBRES. Vide = pas renseigné ; plusieurs membres (à saisir dans Airtable) = exemplaire commun. Les cartes de films affichent « 📀 DVD à Tom ». Code testé localement, à déployer.
+- Propriétaire : champ « Propriétaire » d'EXEMPLAIRES (lien vers MEMBRES). À l'import, la personne connectée est proposée pour tout le lot, et chaque carte peut avoir un autre propriétaire. Le serveur refuse un identifiant absent de MEMBRES. Vide = pas renseigné ; plusieurs membres (à saisir dans Neon) = exemplaire commun. Les cartes de films affichent « 📀 DVD à Tom ». Code testé localement, à déployer.
 - Titre introuvable : nouvelle recherche avec un titre raccourci (« Smitty le chien » → « Smitty »), carte à vérifier.
 - Coffret non détaillé (« Kenshin : la trilogie ») : la saga TMDb est cherchée et chaque film devient une carte, avec le nom du coffret.
 - Séries : cherchées dans TMDb « séries » (numérotation distincte des films), importées dans FILMS avec **Type = Série** ; Réalisateurs = créateurs de la série, Durée = durée d'un épisode, volumes / intégrale dans Édition de l'exemplaire. Le champ Type vide vaut Film (fiches antérieures). Les doublons sont détectés sur le couple (Type, ID TMDb).
-- Le scénario Make de recommandation lit toute la table FILMS : les séries peuvent donc être proposées. À filtrer plus tard (`{Type}!="Série"`) si ce n'est pas souhaité.
+- Les séries peuvent être proposées par les recommandations, comme les films.
 
 - Photo non lue : l'écran liste chaque photo concernée avec son numéro (son rang dans la sélection) et la cause, et « Relire » les renvoie sans les rechoisir. Chaque relecture compte dans le quota du jour. Un titre que TMDb ne peut pas chercher sort « introuvable » au lieu de faire échouer la photo entière.
 - Boîtiers manquants : l'IA compte d'abord les boîtiers visibles, puis décrit ceux qu'elle ne reconnaît pas (place et raison) ; l'écran les liste par photo. Un titre deviné (confiance basse) a sa carte, mais décochée.
@@ -55,7 +55,7 @@ Bouton « Compléter les affiches manquantes » (`POST /completer-fiches`, admin
 2. **TMDb** : themoviedb.org → Paramètres → API → « Jeton d'accès en lecture à l'API » (le long jeton v4, pas la clé v3), à coller dans le secret Scaleway `TMDB_TOKEN`.
 3. **Scaleway** : sauvegarder le code actuel de `videotheque-api`, ajouter les deux secrets, éventuellement les variables `OPENAI_MODELE_VISION`, `OPENAI_MODELE_TEXTE`, `PHOTOS_QUOTA_JOUR`, remplacer le code par `scaleway/handler.js`, Deploy. Vérifier que le délai maximal (timeout) de la fonction est d'au moins 120 s.
 4. **GitHub Pages** : fusionner la PR (`index.html`, `app.js`).
-5. **Premier essai** : une photo de 5 à 10 boîtiers connus, vérifier les cartes, importer 1 ou 2 films, contrôler FILMS / EXEMPLAIRES / GENRES / PERSONNES dans Airtable.
+5. **Premier essai** : une photo de 5 à 10 boîtiers connus, vérifier les cartes, importer 1 ou 2 films, contrôler FILMS et EXEMPLAIRES dans Neon.
 
 ## Tests
 

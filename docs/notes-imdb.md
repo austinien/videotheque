@@ -1,6 +1,6 @@
 # Notes IMDb (et Metacritic) sur les cartes
 
-Statut : **code testé localement** (tests automatisés avec Airtable, TMDb et OMDb simulés ; interface testée dans un navigateur avec une API simulée). **Rien n'est déployé.**
+Statut : **code testé localement** (tests automatisés avec TMDb et OMDb simulés ; interface testée dans un navigateur avec une API simulée). **Rien n'est déployé.**
 
 ## Source
 
@@ -9,7 +9,7 @@ TMDb ne donne pas la note IMDb. On passe par **OMDb** (gratuit, 1000 appels par 
 1. ID IMDb (`tt…`) lu sur TMDb (`movie/{id}/external_ids` ou `tv/{id}/external_ids`) ;
 2. note IMDb et Metascore lus sur OMDb.
 
-## Airtable (champs ajoutés le 20 déc. 2026 dans FILMS)
+## Champs de FILMS
 
 - `ID IMDb` (texte)
 - `Note IMDb /10` (nombre, 1 décimale)
@@ -32,4 +32,4 @@ TMDb ne donne pas la note IMDb. On passe par **OMDb** (gratuit, 1000 appels par 
 3. Remplacer le code par `scaleway/handler.js`, Deploy.
 4. Fusionner la PR, puis cliquer sur « Mettre à jour les notes IMDb ».
 
-Retour arrière : redéployer la sauvegarde. Les nouveaux champs Airtable peuvent rester.
+Retour arrière : redéployer la sauvegarde.

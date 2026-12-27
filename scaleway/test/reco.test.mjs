@@ -1,39 +1,22 @@
-// Tests de la recommandation interne : Airtable et OpenAI sont simulés (fetch remplacé).
+// Tests de la recommandation : OpenAI, TMDb et OMDb sont simulés (fetch remplacé), la base est un vrai Postgres en mémoire.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { fausseBase, DSN } from "./fausse-base.mjs";
 
 const ORIGIN = "https://austinien.github.io";
 Object.assign(process.env, {
   ALLOWED_ORIGIN: ORIGIN,
-  AIRTABLE_BASE_ID: "appTEST",
-  AIRTABLE_TOKEN: "patTEST",
+  NEON_DATABASE_URL: DSN,
   SESSION_SECRET: "s".repeat(40),
   OPENAI_API_KEY: "sk-test-secret",
-  MAKE_RECOMMANDATION_URL: "https://hook.eu1.make.com/secret-reco",
 });
 const { handle, _interne } = await import("../handler.js");
+const base = fausseBase(_interne, () => tables);
 
-let tables, appelsOpenAI, reponseOpenAI, appelsMake, appelsExternes = [], omdbQuotaApres = null;
-function evaluer(formule, id, f) {
-  if (!formule) return true;
-  if (formule === "AND(NOT({À enrichir}),NOT({À vérifier}))") return !f["À enrichir"] && !f["À vérifier"];
-  if (formule === "NOT({À vérifier})") return !f["À vérifier"];
-  const k = /^\{Clé\}=("(?:[^"\\]|\\.)*")$/.exec(formule);
-  if (k) return f["Clé"] === JSON.parse(k[1]);
-  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(",") : [formule];
-  return conds.some((c) => {
-    const m = /^RECORD_ID\(\)=("rec\w+")$/.exec(c);
-    if (!m) throw new Error("Formule non simulée : " + c);
-    return id === JSON.parse(m[1]);
-  });
-}
+let tables, appelsOpenAI, reponseOpenAI, appelsExternes = [], omdbQuotaApres = null;
 globalThis.fetch = async (input, opts = {}) => {
   const url = new URL(String(input));
   const rep = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-  if (url.hostname === "hook.eu1.make.com") {
-    appelsMake.push(Object.fromEntries(url.searchParams));
-    return new Response("Texte Make", { status: 200, headers: { "content-type": "text/plain" } });
-  }
   if (url.hostname === "api.openai.com") {
     const corps = JSON.parse(opts.body);
     appelsOpenAI.push(corps);
@@ -52,71 +35,36 @@ globalThis.fetch = async (input, opts = {}) => {
     const notes = { tt0113277: { imdbRating: "8.3", Metascore: "76" }, tt1392190: { imdbRating: "8.1", Metascore: "N/A" } };
     return rep(200, notes[url.searchParams.get("i")] ? { Response: "True", ...notes[url.searchParams.get("i")] } : { Response: "False", Error: "Incorrect IMDb ID." });
   }
-  assert.equal(url.hostname, "api.airtable.com");
-  const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
-  const t = tables[table];
-  const meth = opts.method || "GET";
-  if (meth === "GET" && id) return t[id] ? rep(200, { id, fields: t[id] }) : rep(404, {});
-  if (meth === "GET") {
-    const formule = url.searchParams.get("filterByFormula");
-    const max = Number(url.searchParams.get("maxRecords") || 1000);
-    const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
-    return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, fields: structuredClone(fields) })) });
-  }
-  if (meth === "DELETE") { delete t[id]; return rep(200, { id, deleted: true }); }
-  const { fields } = JSON.parse(opts.body);
-  if (meth === "PATCH") { Object.assign(t[id], fields); return rep(200, { id, fields: t[id] }); }
-  if (meth === "POST") { const nid = "rec" + Math.random().toString(36).slice(2, 16).padEnd(14, "0"); t[nid] = { ...fields }; return rep(200, { id: nid, fields: t[nid] }); }
-  throw new Error("méthode " + meth);
+  const deLaBase = await base.repondre(url, opts);
+  if (deLaBase) return deLaBase;
+  throw new Error("appel imprévu : " + url.hostname);
 };
 
 const ID = (s) => "rec" + s.padEnd(14, "0");
 const TOM = ID("tom"), JULIEN = ID("julien"), M_TOM = ID("mtom"), M_JULIEN = ID("mjulien");
-const G_ACTION = ID("gaction"), G_THRILLER = ID("gthriller"), G_HORREUR = ID("ghorreur"), G_COMEDIE = ID("gcomedie");
+const G_ACTION = "Action", G_THRILLER = "Thriller", G_HORREUR = "Horreur", G_COMEDIE = "Comédie";
 const HEAT = ID("heat"), MADMAX = ID("madmax"), CRASH = ID("crash"), RING = ID("ring"), AMOUR = ID("amour"), BROUILLON = ID("brouillon");
 const NAS_SEUL = ID("nasseul"), NAS_VIEUX = ID("nasvieux");
-const PACINO = ID("pacino"), DENIRO = ID("deniro"), MANN = ID("mann"), HARDY = ID("hardy");
-
-
-// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
-const fetchUnitaire = globalThis.fetch;
-globalThis.fetch = async (input, opts = {}) => {
-  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
-  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
-  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
-  const records = [];
-  for (const r of corps.records) {
-    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
-    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
-  }
-  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
-};
 
 beforeEach(async () => {
   _interne.viderCache();
+  await base.reinitialiser();
   appelsOpenAI = [];
-  appelsMake = [];
-  delete process.env.RECO_MOTEUR;
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Membre: [M_TOM], Actif: true, Admin: true },
-      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Membre: [M_JULIEN], Actif: true },
+      [TOM]: { Identifiant: "tom", Membre: [M_TOM], Actif: true, Admin: true },
+      [JULIEN]: { Identifiant: "julien", Membre: [M_JULIEN], Actif: true },
     },
     COMPTEURS: {},
     MEMBRES: { [M_TOM]: { "Prénom": "Tom" }, [M_JULIEN]: { "Prénom": "Julien" } },
-    GENRES: {
-      [G_ACTION]: { Genre: "Action" }, [G_THRILLER]: { Genre: "Thriller" },
-      [G_HORREUR]: { Genre: "Horreur" }, [G_COMEDIE]: { Genre: "Comédie" },
-    },
-    PERSONNES: { [PACINO]: { Nom: "Al Pacino" }, [DENIRO]: { Nom: "Robert De Niro" }, [MANN]: { Nom: "Michael Mann" }, [HARDY]: { Nom: "Tom Hardy" } },
     FILMS: {
       [HEAT]: {
         Titre: "Heat", "Année": 1995, "Durée": 170, Genres: [G_ACTION, G_THRILLER], "Tags / ambiance": ["Tendu"],
-        "Acteurs principaux": [PACINO, DENIRO], "Réalisateurs": [MANN],
+        "Acteurs principaux": "Al Pacino, Robert De Niro", "Réalisateurs": "Michael Mann",
         "Résumé IA": "Un braqueur méthodique et un flic obsédé se traquent dans Los Angeles.", Synopsis: "Long synopsis TMDb de Heat.",
-        Affiche: [{ url: "https://dl.airtable.com/heat.jpg", thumbnails: { large: { url: "https://dl.airtable.com/heat-large.jpg" } } }],
+        Affiche: [{ url: "https://image.tmdb.org/t/p/w500/heat.jpg" }],
       },
-      [MADMAX]: { "Résumé IA": "Dans un désert, Furiosa fuit avec Max.", Titre: "Mad Max: Fury Road", "Année": 2015, "Durée": 120, Genres: [G_ACTION], "Acteurs principaux": [HARDY] },
+      [MADMAX]: { "Résumé IA": "Dans un désert, Furiosa fuit avec Max.", Titre: "Mad Max: Fury Road", "Année": 2015, "Durée": 120, Genres: [G_ACTION], "Acteurs principaux": "Tom Hardy" },
       [CRASH]: { Titre: "Crash", "Année": 1996, "Durée": 100, Genres: [G_THRILLER] },
       [RING]: { Titre: "Ring", "Année": 1998, "Durée": 96, Genres: [G_HORREUR] },
       [AMOUR]: { Titre: "Amour & Amnésie", "Année": 2004, "Durée": 99, Genres: [G_COMEDIE] },
@@ -169,7 +117,7 @@ test("la réponse contient affiche, acteurs, réalisateurs et genres", async () 
   assert.deepEqual(r.films[0], {
     titre: "Heat", annee: 1995, duree: 170, serie: false, genres: ["Action", "Thriller"],
     acteurs: ["Al Pacino", "Robert De Niro"], realisateurs: ["Michael Mann"],
-    affiche: "https://dl.airtable.com/heat-large.jpg", notes: { imdb: null, tmdb: null }, id: HEAT, vu: false, monAvis: null,
+    affiche: "https://image.tmdb.org/t/p/w500/heat.jpg", notes: { imdb: null, tmdb: null }, id: HEAT, vu: false, monAvis: null,
     avisFamille: [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }],
     exemplaires: [], resume: "Long synopsis TMDb de Heat.", raison: "R1",
   });
@@ -227,14 +175,6 @@ test("détection des genres : pluriels, accents, synonymes, négation", () => {
   assert.deepEqual(f("de la SF mais sans horreur"), [["Science-Fiction"], ["Horreur"]]);
   assert.deepEqual(f("un polar"), [["Crime"], []]);
   assert.deepEqual(f("un film calme"), [[], []]);
-});
-
-test("RECO_MOTEUR=make : retour à l'ancien scénario, texte brut", async () => {
-  process.env.RECO_MOTEUR = "make";
-  const r = await appel("recommandation", { jeton: jetonPour(JULIEN), corps: { demande: "action" } });
-  assert.equal(r.body, "Texte Make");
-  assert.deepEqual(appelsMake, [{ membre: "Julien", demande: "action" }]);
-  assert.equal(appelsOpenAI.length, 0);
 });
 
 // ---------- Avis ----------
@@ -309,7 +249,7 @@ test("chercher-film : par titre (sans accents), avec mon avis", async () => {
   assert.equal(a.films[0].titre, "Amour & Amnésie");
   assert.equal(a.films[0].monAvis, null);
   const h = lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "heat" } }));
-  assert.equal(h.films[0].affiche, "https://dl.airtable.com/heat-large.jpg");
+  assert.equal(h.films[0].affiche, "https://image.tmdb.org/t/p/w500/heat.jpg");
   assert.equal(h.films[0].monAvis, null); // l'avis de Julien n'est pas « mon » avis
   assert.deepEqual(h.films[0].avisFamille, [{ prenom: "Julien", note: null, commentaire: "secret de Julien", date: null }]);
   const j = lire(await appel("chercher-film", { jeton: jetonPour(JULIEN), corps: { q: "heat" } }));
@@ -371,9 +311,7 @@ test("notes IMDb : quota OMDb atteint, on s'arrête proprement", async () => {
   assert.ok(b.restants > 0);
 });
 
-test("acteurs et réalisateurs en texte, table PERSONNES supprimée", async () => {
-  // Ce que fait Airtable quand on supprime PERSONNES : les liens deviennent du texte « A, B ».
-  delete tables.PERSONNES;
+test("acteurs et réalisateurs : 4 acteurs au plus sur la carte", async () => {
   tables.FILMS[HEAT]["Acteurs principaux"] = "Al Pacino, Robert De Niro, Val Kilmer, Jon Voight, Tom Sizemore";
   tables.FILMS[HEAT]["Réalisateurs"] = "Michael Mann";
   reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
@@ -387,29 +325,28 @@ test("acteurs et réalisateurs en texte, table PERSONNES supprimée", async () =
 test("catalogue gardé en cache entre deux recommandations", async () => {
   reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
   await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
-  const avant = _interne.appelsAirtable();
+  const avant = base.appels;
   await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
-  const second = _interne.appelsAirtable() - avant;
+  const second = base.appels - avant;
   _interne.viderCache();
-  const avant2 = _interne.appelsAirtable();
+  const avant2 = base.appels;
   await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } });
-  assert.ok(second <= _interne.appelsAirtable() - avant2 - 3, `cache : ${second} appels au lieu de ${_interne.appelsAirtable() - avant2}`);
+  assert.ok(second <= base.appels - avant2 - 3, `cache : ${second} appels au lieu de ${base.appels - avant2}`);
 });
 
 test("propriétaire : affiché sur les cartes, exemplaires sans propriétaire ignorés, panne sans effet", async () => {
   const [E1, E2, E3] = [ID("ex1"), ID("ex2"), ID("ex3")];
   tables.EXEMPLAIRES = {
-    [E1]: { Support: "DVD", "Propriétaire": [M_TOM] },
-    [E2]: { Support: "Blu-ray", "Propriétaire": [M_JULIEN, M_TOM] },
-    [E3]: { Support: "DVD" },
+    [E1]: { Film: [HEAT], Support: "DVD", "Propriétaire": [M_TOM] },
+    [E2]: { Film: [HEAT], Support: "Blu-ray", "Propriétaire": [M_JULIEN, M_TOM] },
+    [E3]: { Film: [HEAT], Support: "DVD" },
   };
-  tables.FILMS[HEAT].EXEMPLAIRES = [E1, E2, E3];
   const attendu = [{ support: "DVD", proprietaires: ["Tom"] }, { support: "Blu-ray", proprietaires: ["Julien", "Tom"] }];
   reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "R1" }] };
   const reco = () => appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "action" } });
   assert.deepEqual(lire(await reco()).films[0].exemplaires, attendu);
   assert.deepEqual(lire(await appel("chercher-film", { jeton: jetonPour(TOM), corps: { q: "heat" } })).films[0].exemplaires, attendu);
-  delete tables.EXEMPLAIRES;
+  base.panne = (sql) => sql.includes('from "EXEMPLAIRES" t');
   const r = await reco();
   assert.equal(r.statusCode, 200);
   assert.deepEqual(lire(r).films[0].exemplaires, []);
@@ -458,7 +395,6 @@ test("filtres : mon foyer vient de la session, le NAS reste masqué sans la case
     [ID("e2")]: { Film: [HEAT], Support: "NAS", "Propriétaire": [M_TOM] },
     [ID("e3")]: { Film: [MADMAX], Support: "DVD", "Propriétaire": [M_TOM] },
   };
-  tables.FILMS[HEAT].EXEMPLAIRES = [ID("e1"), ID("e2")];
   const consigne = async (qui, filtres) => {
     reponseOpenAI = { intro: "", choix: [{ id: HEAT, raison: "r" }] };
     const r = lire(await appel("recommandation", { jeton: jetonPour(qui), corps: { demande: "un film d'action", filtres } }));
@@ -483,6 +419,8 @@ test("filtres : mon foyer vient de la session, le NAS reste masqué sans la case
 
 test("filtres : tout est masqué, message clair sans appeler l'IA", async () => {
   for (const f of Object.keys(tables.FILMS)) if (f !== NAS_SEUL) delete tables.FILMS[f];
+  tables.EXEMPLAIRES = { [ID("ex3")]: { Film: [NAS_SEUL], Support: "NAS" } };
+  tables.AVIS = {};
   const r = lire(await appel("recommandation", { jeton: jetonPour(TOM), corps: { demande: "un film d'action" } }));
   assert.match(r.intro, /tes filtres/);
   assert.deepEqual([r.films, appelsOpenAI.length], [[], 0]);

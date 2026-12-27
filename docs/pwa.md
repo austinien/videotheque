@@ -18,7 +18,7 @@ Statut : **code testé localement** (Chromium headless, site servi sous `/videot
 - **Réseau d'abord** : en ligne, on reçoit toujours la version publiée. La copie locale ne sert que hors ligne, ou si le réseau met plus de 4 secondes.
 - Pas de version bloquée : le service worker s'active tout de suite (`skipWaiting` + `clients.claim`), le navigateur ne le garde jamais en cache HTTP (`updateViaCache: "none"`), et l'app vérifie s'il y a une mise à jour à chaque fois qu'on y revient.
 - Si on modifie `sw.js`, changer `VERSION` en haut du fichier : l'ancienne copie est alors effacée.
-- Aucun changement côté Scaleway, Make ou Airtable. La CSP actuelle couvre déjà le manifest et le service worker (`'self'`).
+- Aucun changement côté Scaleway. La CSP actuelle couvre déjà le manifest et le service worker (`'self'`).
 
 ## Installer sur le téléphone
 

@@ -1,18 +1,19 @@
-// Tests de l'import par photos : OpenAI, TMDb et Airtable sont simulés (fetch remplacé).
+// Tests de l'import par photos : OpenAI et TMDb sont simulés (fetch remplacé), la base est un vrai Postgres en mémoire.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { fausseBase, DSN } from "./fausse-base.mjs";
 
 const ORIGIN = "https://austinien.github.io";
 Object.assign(process.env, {
   ALLOWED_ORIGIN: ORIGIN,
-  AIRTABLE_BASE_ID: "appTEST",
-  AIRTABLE_TOKEN: "patTEST",
+  NEON_DATABASE_URL: DSN,
   SESSION_SECRET: "s".repeat(40),
   OPENAI_API_KEY: "sk-test-secret",
   TMDB_TOKEN: "tmdb-test-secret",
   PHOTOS_QUOTA_JOUR: "3",
 });
 const { handle, _interne } = await import("../handler.js");
+const base = fausseBase(_interne, () => tables);
 
 // ---------- Faux TMDb ----------
 const TMDB = {
@@ -41,22 +42,8 @@ function rechercheTmdb(q, annee) {
   return Object.values(TMDB).filter((f) => (f.title + " " + f.original_title).toLowerCase().includes(n) && (!annee || f.release_date.startsWith(String(annee))));
 }
 
-// ---------- Faux Airtable ----------
+// ---------- Appels extérieurs ----------
 let tables, appelsOpenAI, reponseVision, reponseTags, panneOpenAI, panneTmdb;
-function evaluer(formule, id, f) {
-  if (!formule) return true;
-  const lit = (s) => JSON.parse(s);
-  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=AND\(|RECORD_ID)/) : [formule];
-  return conds.some((c) => {
-    let m;
-    if ((m = /^AND\(\{ID TMDb\}=(\d+),\{Type\}(!?=)"Série"\)$/.exec(c)))
-      return Number(f["ID TMDb"]) === Number(m[1]) && ((f.Type === "Série") === (m[2] === "="));
-    if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "") === lit(m[2]);
-    if ((m = /^\{([^}]+)\}=(\d+)$/.exec(c))) return Number(f[m[1]]) === Number(m[2]);
-    if ((m = /^RECORD_ID\(\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return id === lit(m[1]);
-    throw new Error("Formule non simulée : " + c);
-  });
-}
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
 globalThis.fetch = async (input, opts = {}) => {
@@ -94,55 +81,24 @@ globalThis.fetch = async (input, opts = {}) => {
     const id = url.pathname.split("/").pop();
     return DETAILS[id] ? rep(200, DETAILS[id]) : rep(404, {});
   }
-  assert.equal(url.hostname, "api.airtable.com");
-  const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
-  const t = tables[table];
-  const meth = opts.method || "GET";
-  if (meth === "GET" && id) return t[id] ? rep(200, { id, fields: t[id] }) : rep(404, {});
-  if (meth === "GET") {
-    const formule = url.searchParams.get("filterByFormula");
-    const max = Number(url.searchParams.get("maxRecords") || 1000);
-    const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
-    return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, fields: structuredClone(fields) })) });
-  }
-  const { fields } = JSON.parse(opts.body);
-  if (meth === "PATCH") { Object.assign(t[id], fields); return rep(200, { id, fields: t[id] }); }
-  if (meth === "POST") {
-    const nid = nouvelId();
-    t[nid] = { ...fields };
-    // lien réciproque FILMS.EXEMPLAIRES comme le ferait Airtable
-    if (table === "EXEMPLAIRES") for (const fid of fields.Film || []) (tables.FILMS[fid].EXEMPLAIRES ||= []).push(nid);
-    return rep(200, { id: nid, fields: t[nid] });
-  }
-  throw new Error("méthode " + meth);
+  const deLaBase = await base.repondre(url, opts);
+  if (deLaBase) return deLaBase;
+  throw new Error("appel imprévu : " + url.hostname);
 };
 
 let TOM, JULIEN, ALIEN, EX_ALIEN;
 const M_TOM = "recMembreTom00001", M_JULIEN = "recMembreJulien01";
 
-// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
-const fetchUnitaire = globalThis.fetch;
-globalThis.fetch = async (input, opts = {}) => {
-  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
-  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
-  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
-  const records = [];
-  for (const r of corps.records) {
-    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
-    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
-  }
-  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
-};
-
 beforeEach(async () => {
   _interne.viderCache();
+  await base.reinitialiser();
   appelsOpenAI = [];
   panneOpenAI = panneTmdb = null;
   TOM = nouvelId(); JULIEN = nouvelId(); ALIEN = nouvelId(); EX_ALIEN = nouvelId();
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Membre: [M_TOM], Actif: true, Admin: true },
-      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true },
+      [TOM]: { Identifiant: "tom", Membre: [M_TOM], Actif: true, Admin: true },
+      [JULIEN]: { Identifiant: "julien", Actif: true },
     },
     COMPTEURS: {},
     MEMBRES: { [M_TOM]: { "Prénom": "Tom" }, [M_JULIEN]: { "Prénom": "Julien" } },
@@ -468,13 +424,14 @@ test("import sans fiche TMDb : titre seul, reconnu ensuite par son titre", async
 test("compléter les fiches : champs vides seulement, doublons et doutes laissés", async () => {
   assert.equal((await appel("completer-fiches", {}, JULIEN)).statusCode, 403);
   const [parTmdb, parTitre, sansAnnee, doublon, complete] = [1, 2, 3, 4, 5].map(nouvelId);
-  Object.assign(tables.FILMS[ALIEN], { Affiche: [{ url: "x" }] });
+  const ia = { "Résumé IA": "Déjà là", "Tags / ambiance": ["Tendu"] }; // complètes côté IA : pas d'appel OpenAI ici
+  Object.assign(tables.FILMS[ALIEN], { Affiche: [{ url: "x" }], ...ia });
   Object.assign(tables.FILMS, {
     [parTmdb]: { Titre: "Heat", "ID IMDb": "tt0113277", Synopsis: "Mon texte", "Résumé IA": "Mon résumé", "Tags / ambiance": ["Tendu"], "À vérifier": true },
     [sansAnnee]: { Titre: "De Palmas Live 2002" },
     [doublon]: { Titre: "Alien", "Année": 1979 },
     [parTitre]: { Titre: "Smitty", "Année": 1999 },
-    [complete]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "y" }] },
+    [complete]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "y" }], ...ia },
   });
   const avant = structuredClone(tables.FILMS);
   const r = await appel("completer-fiches", {});
@@ -493,4 +450,34 @@ test("compléter les fiches : champs vides seulement, doublons et doutes laissé
   assert.equal(heat["À vérifier"], true);
   for (const id of [ALIEN, parTitre, sansAnnee, doublon, complete]) assert.deepEqual(tables.FILMS[id], avant[id]);
   assert.equal(appelsOpenAI.length, 0);
+});
+
+test("compléter les fiches : tags et résumé IA des fiches déjà reliées à TMDb, sans rien écraser", async () => {
+  const [heat, crash] = [1, 2].map(nouvelId);
+  Object.assign(tables.FILMS, {
+    [heat]: { Titre: "Heat", "ID TMDb": 949, Affiche: [{ url: "h" }], Synopsis: "Mon texte", "Tags / ambiance": ["Drôle"] },
+    [crash]: { Titre: "Crash", "ID TMDb": 884, Affiche: [{ url: "c" }] }, // absent de TMDb : reste incomplète
+  });
+  const r = lire(await appel("completer-fiches", {}));
+  assert.deepEqual(r.completees, ["Heat"]);
+  assert.deepEqual(r.restantes.map((x) => x.titre).sort(), ["Crash", "alien"]);
+  assert.equal(r.nonTraitees, 0);
+  assert.equal(r.decalage, 2); // alien et Crash, sautées au prochain appel
+  assert.equal(r.arret, null);
+  assert.equal(appelsOpenAI.length, 1);
+  assert.equal(tables.FILMS[heat]["Résumé IA"], "Un duel entre un flic et un braqueur.");
+  assert.deepEqual(tables.FILMS[heat]["Tags / ambiance"], ["Drôle"]);
+  assert.equal(tables.FILMS[heat].Synopsis, "Mon texte");
+
+  // le décalage saute les fiches déjà vues
+  const fin = lire(await appel("completer-fiches", { decalage: 2 }));
+  assert.deepEqual([fin.completees, fin.restantes, fin.nonTraitees, fin.decalage], [[], [], 0, 2]);
+  assert.equal((await appel("completer-fiches", { decalage: -1 })).statusCode, 400);
+
+  // OpenAI sans crédit : arrêt annoncé, rien d'écrit
+  delete tables.FILMS[heat]["Résumé IA"];
+  panneOpenAI = (rep) => rep(429, { error: { code: "insufficient_quota" } });
+  const panne = lire(await appel("completer-fiches", {}));
+  assert.match(panne.arret, /quota ou crédit/);
+  assert.equal(tables.FILMS[heat]["Résumé IA"], undefined);
 });

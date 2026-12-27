@@ -1,41 +1,39 @@
-// Neon : copie depuis Airtable puis fonctionnement de l'app sur une vraie base Postgres (PGlite, en mémoire).
-// Seuls le transport HTTPS de Neon, Airtable, TMDb et OpenAI sont simulés.
+// Neon : écritures et lectures vérifiées directement dans une vraie base Postgres (PGlite, en mémoire).
+// Seuls le transport HTTPS de Neon, TMDb, MusicBrainz et OpenAI sont simulés.
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { PGlite } from "@electric-sql/pglite";
+import { fausseBase, DSN } from "./fausse-base.mjs";
 
 const ORIGIN = "https://austinien.github.io";
-const DSN = "postgresql://proprietaire:motdepasse@ep-test-123-pooler.eu-central-1.aws.neon.tech/neondb?sslmode=require";
 Object.assign(process.env, {
-  ALLOWED_ORIGIN: ORIGIN, AIRTABLE_BASE_ID: "appFILMS", AIRTABLE_TOKEN: "patTEST", SESSION_SECRET: "s".repeat(40),
+  ALLOWED_ORIGIN: ORIGIN, SESSION_SECRET: "s".repeat(40),
   OPENAI_API_KEY: "sk-test", TMDB_TOKEN: "tmdb-test", NEON_DATABASE_URL: DSN,
 });
 const { handle, _interne } = await import("../handler.js");
+const base = fausseBase(_interne, () => tables);
+const { db } = base;
 
 const rid = (x) => "rec" + x.padEnd(14, "x");
 const TOM = rid("Tom"), JULIEN = rid("Julien"), A_TOM = rid("AccesTom"), A_JULIEN = rid("AccesJulien");
-const ALIEN = rid("Alien"), SERIE = rid("Serie"), ENRICHIR = rid("Enrichir"), SF = rid("SF"), HORREUR = rid("Horreur");
+const ALIEN = rid("Alien"), SERIE = rid("Serie"), ENRICHIR = rid("Enrichir"), SF = "Science-Fiction", HORREUR = "Horreur";
 const RELEASE = "d6ba59eb-2032-4919-8aff-138076f83939", GROUPE = "f5f5f462-ad69-3db4-9c1b-a88aec7790e3", ARTISTE = "f8e2ddaf-f556-4e1f-8ab2-f111bc6410ee";
-let airtable, appelsAirtable, tmdbEnPanne, derniereConsigne;
-const db = new PGlite();
+let tables, derniereConsigne;
 
 function donnees() {
   const t = {
-    MEMBRES: { [TOM]: { "Prénom": "Tom", AVIS: [rid("Avis1")] }, [JULIEN]: { "Prénom": "Julien" } },
+    MEMBRES: { [TOM]: { "Prénom": "Tom" }, [JULIEN]: { "Prénom": "Julien" } },
     ACCES: {
-      [A_TOM]: { Identifiant: "tom", Membre: [TOM], "Prénom": ["Tom"], Actif: true, Admin: true, "Hash PIN": "secret", "Email Google": "tom@example.com" },
-      [A_JULIEN]: { Identifiant: "julien", Membre: [JULIEN], "Prénom": ["Julien"], Actif: true },
+      [A_TOM]: { Identifiant: "tom", Membre: [TOM], Actif: true, Admin: true, "Email Google": "tom@example.com" },
+      [A_JULIEN]: { Identifiant: "julien", Membre: [JULIEN], Actif: true },
     },
-    GENRES: { [SF]: { Genre: "Science-Fiction" }, [HORREUR]: { Genre: "Horreur" } },
     FILMS: {
-      [ALIEN]: { Titre: 'Alien, le "huitième" passager', "ID TMDb": 348, "Année": 1979, "Durée": 117, Genres: [SF, HORREUR], "Tags / ambiance": ["Tendu"], "Note TMDb /10": 8.1, "Résumé IA": "L'équipage", Affiche: [{ url: "https://dl.airtable.com/expire.jpg" }], "Notes MAJ le": "2026-12-20" },
+      [ALIEN]: { Titre: 'Alien, le "huitième" passager', "ID TMDb": 348, "Année": 1979, "Durée": 117, Genres: [SF, HORREUR], "Tags / ambiance": ["Tendu"], "Note TMDb /10": 8.1, "Résumé IA": "L'équipage", Affiche: [{ url: "https://image.tmdb.org/t/p/w500/movie-348.jpg" }], "Notes MAJ le": "2026-12-20" },
       [SERIE]: { Titre: "Série homonyme", "ID TMDb": 348, Type: "Série" },
       [ENRICHIR]: { Titre: "À compléter", "ID TMDb": 5, "À enrichir": true },
     },
     EXEMPLAIRES: { [rid("Ex1")]: { Exemplaire: "Alien — DVD", Film: [ALIEN], Support: "DVD", "Propriétaire": [TOM, JULIEN] } },
     AVIS: {
       [rid("Avis1")]: { Membre: [TOM], Film: [ALIEN], Vu: true, "Note personnelle /10": 9, "Date de dernier visionnage": "2026-09-02" },
-      [rid("AvisVide")]: {},
     },
   };
   for (let i = 0; i < 230; i++) {
@@ -48,22 +46,9 @@ function donnees() {
 globalThis.fetch = async (input, opts = {}) => {
   const url = new URL(String(input));
   const rep = (status, body) => new Response(JSON.stringify(body), { status });
-  if (url.hostname === "api.eu-central-1.aws.neon.tech") {
-    assert.equal(url.pathname, "/sql");
-    assert.equal(opts.headers["Neon-Connection-String"], DSN);
-    try {
-      const results = await db.transaction(async (tx) => {
-        const out = [];
-        for (const { query, params } of JSON.parse(opts.body).queries) out.push({ rows: (await tx.query(query, params)).rows });
-        return out;
-      });
-      return rep(200, { results });
-    } catch (e) {
-      return rep(400, { message: e.message, code: e.code });
-    }
-  }
+  const deLaBase = await base.repondre(url, opts);
+  if (deLaBase) return deLaBase;
   if (url.hostname === "api.themoviedb.org") {
-    if (tmdbEnPanne) return rep(500, {});
     const [, , media, id] = url.pathname.split("/");
     if (media === "movie" && id === "949")
       return rep(200, { id: 949, title: "Heat", original_title: "Heat", release_date: "1995-12-15", overview: "Un braqueur.", runtime: 170, vote_average: 7.94, poster_path: "/heat.jpg", genres: [{ name: "Crime" }], credits: { crew: [{ job: "Director", name: "Michael Mann" }], cast: [{ name: "Al Pacino" }] } });
@@ -84,17 +69,7 @@ globalThis.fetch = async (input, opts = {}) => {
     const texte = corps.text.format.name === "tags" || derniereConsigne.includes("Analyse ") ? { tags: ["Tendu"], resume: "Duel." } : { intro: "Voici", choix: [{ id: ALIEN, raison: "Culte" }] };
     return rep(200, { status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(texte) }] }] });
   }
-  assert.equal(url.hostname, "api.airtable.com");
-  appelsAirtable++;
-  assert.equal(opts.method, "GET", "Airtable ne doit jamais être modifié");
-  const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
-  if (id) return airtable[table][id] ? rep(200, { id, fields: airtable[table][id] }) : rep(404, {});
-  const tous = Object.entries(airtable[table]);
-  const debut = Number((url.searchParams.get("offset") || "itr/0").split("/")[1]);
-  return rep(200, {
-    records: tous.slice(debut, debut + 100).map(([i, fields]) => ({ id: i, createdTime: "2026-12-19T12:00:00.000Z", fields })),
-    ...(debut + 100 < tous.length ? { offset: `itr/${debut + 100}` } : {}),
-  });
+  throw new Error("appel imprévu : " + url.hostname);
 };
 
 const jeton = (r) => _interne.signer({ r, v: 0, iat: 0, exp: Math.floor(Date.now() / 1000) + 3600 });
@@ -102,69 +77,11 @@ const appel = async (route, corps, qui = A_TOM) => {
   const r = await handle({ httpMethod: corps ? "POST" : "GET", path: "/" + route, headers: { origin: ORIGIN, authorization: "Bearer " + jeton(qui) }, body: corps && JSON.stringify(corps) });
   return { statut: r.statusCode, ...JSON.parse(r.body) };
 };
-async function copier() {
-  let { suite, statut, ...reste } = await appel("copier-vers-neon", {});
-  if (statut !== 200) return { statut, ...reste };
-  const total = {};
-  let r;
-  while (suite) {
-    r = await appel("copier-vers-neon", suite);
-    assert.equal(r.statut, 200);
-    total[r.table] = (total[r.table] || 0) + r.copies;
-    suite = r.suite;
-  }
-  return { total, dansNeon: r.dansNeon };
-}
-
 before(() => { console.error = () => {}; });
 beforeEach(async () => {
   _interne.viderCache();
-  delete process.env.STOCKAGE;
-  airtable = donnees();
-  tmdbEnPanne = false;
-  await db.exec("drop schema public cascade; create schema public;");
-  await copier();
-  process.env.STOCKAGE = "neon";
-  _interne.viderCache();
-  appelsAirtable = 0;
-});
-
-test("copie : tout arrive, par pages, liens et genres compris", async () => {
-  delete process.env.STOCKAGE;
-  const { total, dansNeon } = await copier(); // relancer ne crée pas de doublon
-  assert.deepEqual(total, { MEMBRES: 2, FILMS: 233, EXEMPLAIRES: 231, AVIS: 1, ACCES: 2 });
-  assert.deepEqual(dansNeon, total);
-  const f = (await db.query(`select * from "FILMS" where id = $1`, [ALIEN])).rows[0];
-  assert.deepEqual(f.Genres, ["Science-Fiction", "Horreur"]);
-  assert.equal(f.Affiche, "https://image.tmdb.org/t/p/w500/movie-348.jpg");
-  assert.equal(f.Titre, 'Alien, le "huitième" passager');
-  const colonnes = (await db.query(`select column_name from information_schema.columns where table_name = 'ACCES'`)).rows.map((x) => x.column_name);
-  assert.ok(!colonnes.includes("Hash PIN"));
-});
-
-test("copie : TMDb en panne, les fiches passent quand même sans affiche", async () => {
-  delete process.env.STOCKAGE;
-  tmdbEnPanne = true;
-  assert.equal((await copier()).total.FILMS, 233);
-});
-
-test("copie : réservée à l'admin, refusée une fois sur Neon ou si l'app y a déjà écrit", async () => {
-  assert.equal((await appel("copier-vers-neon", {})).statut, 409);
-  assert.equal((await appel("importer", { elements: [{ tmdbId: 949, support: "DVD", steelbook: false }] })).statut, 200);
-  delete process.env.STOCKAGE;
-  _interne.viderCache();
-  assert.equal((await appel("copier-vers-neon", {}, A_JULIEN)).statut, 403);
-  assert.equal((await appel("copier-vers-neon", {})).statut, 409);
-  assert.equal((await appel("copier-vers-neon", { table: "pg_user" })).statut, 400);
-  assert.equal(Number((await db.query(`select count(*) as n from "FILMS"`)).rows[0].n), 234);
-});
-
-test("bouton de copie : annoncé à l'admin seulement, et seulement avant la bascule", async () => {
-  assert.equal((await appel("session")).membre.copieNeon, undefined);
-  delete process.env.STOCKAGE;
-  _interne.viderCache();
-  assert.equal((await appel("session")).membre.copieNeon, true);
-  assert.equal((await appel("session", null, A_JULIEN)).membre.copieNeon, undefined);
+  tables = donnees();
+  await base.reinitialiser();
 });
 
 test("import : nouveau film puis doublon, sans confondre film et série de même numéro", async () => {
@@ -180,7 +97,6 @@ test("import : nouveau film puis doublon, sans confondre film et série de même
   const libre = { titreLibre: `L'effet "Papayon"`, support: "DVD", steelbook: false };
   assert.equal((await appel("importer", { elements: [libre] })).resultats[0].statut, "film_et_exemplaire");
   assert.equal((await appel("importer", { elements: [libre] })).resultats[0].statut, "doublon");
-  assert.equal(appelsAirtable, 0);
 });
 
 test("avis : individuel, modifiable, supprimable", async () => {
@@ -208,7 +124,6 @@ test("recommandation : catalogue, genres, affiche, avis et compteurs lus dans Ne
   assert.ok(!derniereConsigne.includes("À compléter")); // « À enrichir » écarté
   await appel("recommandation", { demande: "un film d'horreur" });
   assert.deepEqual((await db.query(`select "Nombre" as n from "COMPTEURS"`)).rows.map((x) => x.n), [2, 2]);
-  assert.equal(appelsAirtable, 0);
 });
 
 test("session : révoquée partout, compte désactivé refusé", async () => {
@@ -235,7 +150,7 @@ test("panne Neon : message générique, jamais l'adresse de connexion", async ()
   assert.ok(!JSON.stringify(r).includes("motdepasse"));
 });
 
-test("CDthèque : ajout, doublon, catalogue et date d'ajout dans Neon, sans Airtable", async () => {
+test("CDthèque : ajout, doublon, catalogue et date d'ajout dans Neon", async () => {
   const element = { releaseId: RELEASE, support: "CD", emplacement: "Salon" };
   assert.equal((await appel("musique-importer", { elements: [element] })).resultats[0].statut, "album_et_exemplaire");
   assert.equal((await appel("musique-importer", { elements: [element] })).resultats[0].statut, "doublon");
@@ -246,19 +161,10 @@ test("CDthèque : ajout, doublon, catalogue et date d'ajout dans Neon, sans Airt
   assert.equal(albums[0].pochette, `https://coverartarchive.org/release/${RELEASE}/front-500`);
   assert.deepEqual(albums[0].exemplaires.map((x) => [x.support, x.emplacement]), [["CD", "Salon"], ["Vinyle", "Salon"]]);
   assert.ok(Date.parse(albums[0].ajout) > Date.now() - 60000);
-  assert.equal(appelsAirtable, 0);
-});
-
-test("copie des films : ne vide jamais la CDthèque", async () => {
-  await db.query(`insert into "ARTISTES" ("Nom") values ('Hugues Aufray')`);
-  delete process.env.STOCKAGE;
-  _interne.viderCache();
-  assert.equal((await copier()).total.FILMS, 233);
-  assert.equal((await db.query(`select 1 from "ARTISTES"`)).rows.length, 1);
 });
 
 test("foyers : colonne ajoutée au premier enregistrement, réglage réservé à l'admin", async () => {
-  await db.exec(`alter table "MEMBRES" drop column "Foyer"`); // la base actuelle, copiée avant les foyers
+  await db.exec(`alter table "MEMBRES" drop column "Foyer"`); // une base créée avant les foyers
   let r = await appel("foyers");
   assert.equal(r.statut, 200);
   assert.equal(r.monFoyer, null);

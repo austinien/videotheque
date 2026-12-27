@@ -1,6 +1,7 @@
-// Tests de la passerelle : Airtable, Google et Make sont simulés (fetch remplacé).
+// Tests de la passerelle : Google et OpenAI sont simulés (fetch remplacé), la base est un vrai Postgres en mémoire.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { fausseBase, DSN } from "./fausse-base.mjs";
 import crypto from "node:crypto";
 
 const ORIGIN = "https://austinien.github.io";
@@ -8,14 +9,14 @@ const CLIENT_ID = "123-test.apps.googleusercontent.com";
 Object.assign(process.env, {
   ALLOWED_ORIGIN: ORIGIN,
   GOOGLE_CLIENT_ID: CLIENT_ID,
-  AIRTABLE_BASE_ID: "appTEST",
-  AIRTABLE_TOKEN: "patTEST",
+  NEON_DATABASE_URL: DSN,
   SESSION_SECRET: "s".repeat(40),
-  MAKE_RECOMMANDATION_URL: "https://hook.eu1.make.com/secret-reco",
+  OPENAI_API_KEY: "sk-test",
   RECO_QUOTA_JOUR: "3",
   RECO_QUOTA_TOTAL: "5",
 });
 const { handle, _interne } = await import("../handler.js");
+const base = fausseBase(_interne, () => tables);
 
 // ---------- Faux Google ----------
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -31,17 +32,8 @@ function jetonGoogle(charge, { kid = KID, cle = privateKey } = {}) {
   return `${h}.${c}.${s}`;
 }
 
-// ---------- Faux Airtable (évalue les quelques formules utilisées) ----------
-let tables, appelsMake;
-function evaluer(formule, f) {
-  const lit = (s) => JSON.parse(s);
-  let m;
-  if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(formule))) return String(f[m[1]] ?? "") === lit(m[2]);
-  if ((m = /^AND\(\{(.+?)\}, \{(.+?)\}!=""\)$/.exec(formule))) return !!f[m[1]] && !!f[m[2]];
-  if ((m = /^AND\(LOWER\(\{(.+?)\}\)=("(?:[^"\\]|\\.)*"), \{(.+?)\}=""\)$/.exec(formule)))
-    return String(f[m[1]] ?? "").toLowerCase() === lit(m[2]) && !f[m[3]];
-  throw new Error("Formule non simulée : " + formule);
-}
+// ---------- Appels extérieurs ----------
+let tables, consignes;
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
 globalThis.fetch = async (input, opts = {}) => {
@@ -49,61 +41,31 @@ globalThis.fetch = async (input, opts = {}) => {
   const rep = (status, body, headers = {}) =>
     new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers });
   if (url.hostname === "www.googleapis.com") return rep(200, { keys: [jwk] }, { "cache-control": "max-age=3600" });
-  if (url.hostname === "hook.eu1.make.com") {
-    appelsMake.push(Object.fromEntries(url.searchParams));
-    return rep(200, "Je te propose Alien.", { "content-type": "text/plain; charset=utf-8" });
+  if (url.hostname === "api.openai.com") {
+    consignes.push(JSON.parse(opts.body).input[0].content[0].text);
+    return rep(200, { status: "completed", output: [{ content: [{ type: "output_text", text: JSON.stringify({ intro: "", choix: [{ id: ALIEN, raison: "Culte" }] }) }] }] });
   }
-  assert.equal(url.hostname, "api.airtable.com");
-  assert.equal(opts.headers.Authorization, "Bearer patTEST");
-  const [, , , table, id] = url.pathname.split("/").map(decodeURIComponent);
-  const t = tables[table];
-  const meth = opts.method || "GET";
-  if (meth === "GET" && id) return t[id] ? rep(200, { id, fields: t[id] }) : rep(404, {});
-  if (meth === "GET") {
-    const formule = url.searchParams.get("filterByFormula");
-    const max = Number(url.searchParams.get("maxRecords"));
-    const recs = Object.entries(t).filter(([, f]) => evaluer(formule, f)).slice(0, max);
-    return rep(200, { records: recs.map(([id, fields]) => ({ id, fields: structuredClone(fields) })) });
-  }
-  const { fields } = JSON.parse(opts.body);
-  if (meth === "PATCH") {
-    for (const [k, v] of Object.entries(fields)) if (v === null) delete t[id][k]; else t[id][k] = v;
-    return rep(200, { id, fields: t[id] });
-  }
-  if (meth === "POST") {
-    const nid = nouvelId();
-    t[nid] = { ...fields };
-    return rep(200, { id: nid, fields: t[nid] });
-  }
-  throw new Error("méthode " + meth);
+  const deLaBase = await base.repondre(url, opts);
+  if (deLaBase) return deLaBase;
+  throw new Error("appel imprévu : " + url.hostname);
 };
 
 let TOM, JULIEN, ANNE;
-
-// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
-const fetchUnitaire = globalThis.fetch;
-globalThis.fetch = async (input, opts = {}) => {
-  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
-  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
-  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
-  const records = [];
-  for (const r of corps.records) {
-    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
-    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
-  }
-  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
-};
+const ALIEN = "recAlien000000000", M_TOM = "recMembreTom00000", M_JULIEN = "recMembreJulien00";
 
 beforeEach(async () => {
   _interne.viderCache();
-  appelsMake = [];
+  await base.reinitialiser();
+  consignes = [];
   TOM = nouvelId(); JULIEN = nouvelId(); ANNE = nouvelId();
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true, "Email Google": "Tom@Example.com" },
-      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true, "Email Google": "julien@example.com" },
-      [ANNE]: { Identifiant: "anne-marie", "Prénom": ["Anne-Marie"], Actif: false, "Email Google": "am@example.com" },
+      [TOM]: { Identifiant: "tom", Membre: [M_TOM], Actif: true, Admin: true, "Email Google": "Tom@Example.com" },
+      [JULIEN]: { Identifiant: "julien", Membre: [M_JULIEN], Actif: true, "Email Google": "julien@example.com" },
+      [ANNE]: { Identifiant: "anne-marie", Actif: false, "Email Google": "am@example.com" },
     },
+    MEMBRES: { [M_TOM]: { "Prénom": "Tom" }, [M_JULIEN]: { "Prénom": "Julien" } },
+    FILMS: { [ALIEN]: { Titre: "Alien" } },
     COMPTEURS: {},
   };
 });
@@ -133,13 +95,13 @@ test("CORS : seule l'origine GitHub Pages est acceptée", async () => {
   assert.equal(ko.statusCode, 403);
 });
 
-test("connexion par PIN retirée : les anciennes routes n'existent plus", async () => {
+test("anciennes routes (membres, PIN, copie Airtable) : elles n'existent plus", async () => {
   // sans jeton : refus avant toute autre chose
-  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"]])
+  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"], ["POST", "copier-vers-neon"]])
     assert.equal((await appel(m, route, { corps: { membre: "tom", pin: "482915" } })).statusCode, 401, route);
   // même connecté : route inconnue
   const jeton = await connecter();
-  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"]])
+  for (const [m, route] of [["GET", "membres"], ["POST", "connexion-pin"], ["POST", "definir-pin"], ["POST", "copier-vers-neon"]])
     assert.equal((await appel(m, route, { jeton, corps: { pin: "804172" } })).statusCode, 404, route);
 });
 
@@ -182,17 +144,18 @@ test("routes protégées : sans jeton, jeton falsifié, expiré, révoqué, comp
 
 test("session : une seule lecture d'ACCES pour plusieurs appels rapprochés", async () => {
   const jeton = await connecter();
-  const avant = _interne.appelsAirtable();
+  const avant = base.appels;
   for (let i = 0; i < 3; i++) assert.equal((await appel("GET", "session", { jeton })).statusCode, 200);
-  assert.equal(_interne.appelsAirtable() - avant, 1);
+  assert.equal(base.appels - avant, 1);
 });
 
 test("recommandation : le membre vient de la session, pas du paramètre", async () => {
   const jeton = await connecter("julien");
   const r = await appel("POST", "recommandation", { jeton, corps: { demande: "un film qui fait peur", membre: "Tom" } });
   assert.equal(r.statusCode, 200);
-  assert.equal(r.body, "Je te propose Alien.");
-  assert.deepEqual(appelsMake, [{ membre: "Julien", demande: "un film qui fait peur" }]);
+  assert.equal(lire(r).films[0].titre, "Alien");
+  assert.match(consignes[0], /DEMANDE DE Julien : un film qui fait peur/);
+  assert.doesNotMatch(consignes[0], /Tom/);
 });
 
 test("recommandation : validation de la demande et quotas", async () => {
@@ -207,7 +170,7 @@ test("recommandation : validation de la demande et quotas", async () => {
   assert.equal((await appel("POST", "recommandation", { jeton: jt, corps: { demande: "drame" } })).statusCode, 200);
   const r = await appel("POST", "recommandation", { jeton: jt, corps: { demande: "drame" } });
   assert.equal(lire(r).erreur, "Quota familial du jour atteint");
-  assert.equal(appelsMake.length, 5);
+  assert.equal(consignes.length, 5);
 });
 
 test("Google : première connexion par email autorisé puis association du sub", async () => {
@@ -237,7 +200,7 @@ test("Google : refus si non autorisé, non vérifié, mauvaise audience, expiré
   assert.equal(tables.ACCES[TOM]["Google sub"], undefined);
 });
 
-test("échappement des formules Airtable", () => {
+test("échappement des formules de filtre", () => {
   assert.equal(_interne.chaineFormule('a"b\\c'), '"a\\"b\\\\c"');
 });
 
@@ -248,4 +211,14 @@ test("configuration manquante : erreur propre, pas de détail", async () => {
   process.env.SESSION_SECRET = s;
   assert.equal(r.statusCode, 500);
   assert.equal(lire(r).erreur, "Passerelle mal configurée");
+});
+
+test("recommandation sans clé OpenAI : refus clair, sans entamer le quota", async () => {
+  const jeton = await connecter();
+  const cle = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  const r = await appel("POST", "recommandation", { jeton, corps: { demande: "drame" } });
+  process.env.OPENAI_API_KEY = cle;
+  assert.equal(r.statusCode, 503);
+  assert.deepEqual(tables.COMPTEURS, {});
 });
