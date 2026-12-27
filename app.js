@@ -45,7 +45,6 @@ function afficherApp(membre) {
   $("bonjour").replaceChildren("Bonjour ", el("strong", { textContent: membre.prenom }), " 👋");
   $("bloc-import").hidden = !membre.admin;
   $("bloc-ajout-cd").hidden = !membre.admin;
-  $("btn-copie-neon").hidden = !membre.copieNeon;
   choisirOnglet(localStorage.getItem(CLE_ONGLET) === "musique" ? "musique" : "films");
   chargerFiltres();
   chargerFoyers();
@@ -257,7 +256,7 @@ $("chercher").addEventListener("click", async () => {
   });
 })();
 
-// Réponse JSON { intro, films: [...] } ; l'ancien moteur Make renvoie du texte brut.
+// Réponse JSON { intro, films: [...] }.
 const RECO_PAR_PAGE = 3;
 // Synopsis replié sur 4 lignes, « Lire la suite » s'il dépasse.
 function blocResume(texte) {
@@ -284,7 +283,6 @@ function blocResume(texte) {
 }
 function afficherRecommandation(r) {
   const zone = $("resultat");
-  if (typeof r === "string") { zone.className = ""; zone.textContent = r; return; }
   zone.className = "reco";
   const enfants = [];
   if (r.intro) enfants.push(el("p", { class: "reco-intro", textContent: r.intro }));
@@ -486,7 +484,7 @@ $("btn-deconnexion-partout").addEventListener("click", async () => {
 });
 
 // ---------- Import depuis des photos (admin) ----------
-// Rien n'est écrit dans Airtable avant « Importer la sélection ».
+// Rien n'est enregistré avant « Importer la sélection ».
 const SUPPORTS = ["DVD", "Blu-ray", "UHD Blu-ray", "Blu-ray 3D"];
 const STATUTS = {
   sur: ["Identifié", "ok"],
@@ -907,35 +905,6 @@ $("btn-notes-imdb").addEventListener("click", async () => {
   }
 });
 
-// Copie Airtable → Neon (admin) : le serveur copie 100 enregistrements par appel et indique l'étape suivante.
-// Le bouton n'apparaît que si Neon est configuré et pas encore utilisé par l'app.
-$("btn-copie-neon").addEventListener("click", async () => {
-  const bouton = $("btn-copie-neon");
-  bouton.disabled = true;
-  const copies = {};
-  let sansAffiche = 0, dansNeon = null;
-  try {
-    message("msg-neon", "Préparation des tables…");
-    let { suite } = await api("/copier-vers-neon", { methode: "POST", corps: {} });
-    while (suite) {
-      const r = await api("/copier-vers-neon", { methode: "POST", corps: suite });
-      copies[r.table] = (copies[r.table] || 0) + r.copies;
-      sansAffiche += r.sansAffiche;
-      dansNeon = r.dansNeon;
-      suite = r.suite;
-      message("msg-neon", "Copie… " + (copies.FILMS || 0) + " fiches, " + (copies.EXEMPLAIRES || 0) + " exemplaires");
-    }
-    const complet = !!dansNeon && Object.keys(copies).every((t) => copies[t] === dansNeon[t]);
-    message("msg-neon", complet
-      ? "Copie terminée et vérifiée : " + copies.FILMS + " fiches, " + copies.EXEMPLAIRES + " exemplaires, " + copies.AVIS + " avis" + (sansAffiche ? " (" + sansAffiche + " sans affiche)" : "") + "."
-      : "Copie incomplète : relance-la.", complet);
-  } catch (e) {
-    message("msg-neon", "Copie interrompue : " + e.message + ". Tu peux la relancer.");
-  } finally {
-    bouton.disabled = false;
-  }
-});
-
 $("btn-vider").addEventListener("click", () => { lignesImport = []; photosEchouees = []; photosIncompletes = []; if (!fileEnCours) numeroPhoto = 0; dessinerCartes(); dessinerEchecs(); message("msg-import", ""); });
 
 // ---------- Démarrage ----------
@@ -1041,7 +1010,7 @@ $("cd-support").replaceChildren(...SUPPORTS_MUSIQUE.map((s) => el("option", { va
 
 // MusicBrainz est interrogé depuis le navigateur : il limite à 1 requête par seconde et par adresse IP,
 // et celles de Scaleway sont partagées avec d'autres clients (d'où les « MusicBrainz est occupé »).
-// La fonction Scaleway ne fait plus que trier les résultats et écrire dans Airtable. Si MusicBrainz
+// La fonction Scaleway ne fait plus que trier les résultats et écrire dans la base. Si MusicBrainz
 // ne répond pas ou ne connaît pas le disque, le serveur cherche sur Deezer.
 const MB = "https://musicbrainz.org/ws/2/";
 const attendreMs = (ms) => new Promise((r) => setTimeout(r, ms));

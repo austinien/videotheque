@@ -1,19 +1,19 @@
-// Tests de la CDthèque : MusicBrainz et Airtable sont simulés (fetch remplacé).
+// Tests de la CDthèque : MusicBrainz, Deezer et OpenAI sont simulés (fetch remplacé), la base est un vrai Postgres en mémoire.
 import { test, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { fausseBase, DSN } from "./fausse-base.mjs";
 
 const ORIGIN = "https://austinien.github.io";
 Object.assign(process.env, {
   ALLOWED_ORIGIN: ORIGIN,
-  AIRTABLE_BASE_ID: "appTEST",
-  AIRTABLE_TOKEN: "patTEST",
+  NEON_DATABASE_URL: DSN,
   SESSION_SECRET: "s".repeat(40),
-  AIRTABLE_BASE_MUSIQUE: "appMUSIQUE",
   MUSICBRAINZ_DELAI_MS: "0",
   OPENAI_API_KEY: "sk-test-secret",
   PHOTOS_QUOTA_JOUR: "2",
 });
 const { handle, _interne } = await import("../handler.js");
+const base = fausseBase(_interne, () => tables);
 
 const RG_BREL = "11111111-1111-1111-1111-111111111111";
 const REL_BREL_FR = "22222222-2222-2222-2222-222222222222";
@@ -53,17 +53,6 @@ const DZ_ALBUM = {
 };
 let n = 0;
 const nouvelId = () => "rec" + String(++n).padStart(14, "0");
-function evaluer(formule, id, f) {
-  if (!formule) return true;
-  const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(/,(?=\{|RECORD_ID|LOWER)/) : [formule];
-  return conds.some((c) => {
-    let m;
-    if ((m = /^\{([^}]+)\}=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "") === JSON.parse(m[2]);
-    if ((m = /^RECORD_ID\(\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return id === JSON.parse(m[1]);
-    if ((m = /^LOWER\(\{([^}]+)\}\)=("(?:[^"\\]|\\.)*")$/.exec(c))) return String(f[m[1]] ?? "").toLowerCase() === JSON.parse(m[2]);
-    throw new Error("Formule non simulée : " + c);
-  });
-}
 globalThis.fetch = async (input, opts = {}) => {
   const url = new URL(String(input));
   const rep = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -106,49 +95,16 @@ globalThis.fetch = async (input, opts = {}) => {
     if (type === "release-group" && id === RG_BO) return rep(200, { id: RG_BO, genres: [{ name: "film score" }] });
     return rep(404, {});
   }
-  assert.equal(url.hostname, "api.airtable.com");
-  const [, , base, table, id] = url.pathname.split("/").map(decodeURIComponent);
-  // les tables musique vivent dans leur propre base, les autres dans celle des films
-  assert.equal(base, ["ALBUMS", "ARTISTES", "EXEMPLAIRES_MUSIQUE"].includes(table) ? "appMUSIQUE" : "appTEST", table);
-  const t = tables[table];
-  const meth = opts.method || "GET";
-  if (meth === "GET" && id) return t[id] ? rep(200, { id, fields: t[id] }) : rep(404, {});
-  if (meth === "GET") {
-    const formule = url.searchParams.get("filterByFormula");
-    const max = Number(url.searchParams.get("maxRecords") || 1000);
-    const recs = Object.entries(t).filter(([rid, f]) => evaluer(formule, rid, f)).slice(0, max);
-    return rep(200, { records: recs.map(([rid, fields]) => ({ id: rid, createdTime: "2026-12-20T10:00:00.000Z", fields: structuredClone(fields) })) });
-  }
-  if (meth === "PATCH") { Object.assign(t[id], JSON.parse(opts.body).fields); return rep(200, { id, fields: t[id] }); }
-  if (meth === "POST") {
-    const { fields } = JSON.parse(opts.body);
-    const nid = nouvelId();
-    t[nid] = { ...fields };
-    // liens réciproques, comme le ferait Airtable
-    if (table === "EXEMPLAIRES_MUSIQUE") for (const a of fields.Album || []) (tables.ALBUMS[a].Exemplaires ||= []).push(nid);
-    return rep(200, { id: nid, fields: t[nid] });
-  }
-  throw new Error("méthode " + meth);
+  const deLaBase = await base.repondre(url, opts);
+  if (deLaBase) return deLaBase;
+  throw new Error("appel imprévu : " + url.hostname);
 };
 
 let TOM, JULIEN;
 
-// Création groupée d'Airtable ({ records: [...] }) : rejouée enregistrement par enregistrement sur le faux Airtable.
-const fetchUnitaire = globalThis.fetch;
-globalThis.fetch = async (input, opts = {}) => {
-  const corps = opts.body && ["POST", "PATCH"].includes(opts.method) && new URL(String(input)).hostname === "api.airtable.com" ? JSON.parse(opts.body) : null;
-  if (!corps || !Array.isArray(corps.records)) return fetchUnitaire(input, opts);
-  assert.ok(corps.records.length <= 10, "Airtable accepte 10 enregistrements par appel");
-  const records = [];
-  for (const r of corps.records) {
-    const url = opts.method === "PATCH" ? String(input) + "/" + r.id : input;
-    records.push(await (await fetchUnitaire(url, { ...opts, body: JSON.stringify({ fields: r.fields, typecast: corps.typecast }) })).json());
-  }
-  return new Response(JSON.stringify({ records }), { status: 200, headers: { "content-type": "application/json" } });
-};
-
-beforeEach(() => {
+beforeEach(async () => {
   _interne.viderCache();
+  await base.reinitialiser();
   appelsMb = []; appelsOpenAI = []; occupe = 0; appelsDeezer = []; deezerQuota = 0;
   reponseVision = { disques: [
     { titre: "Les Marquises", artiste: "Jacques Brel", code_barres: "0 42281 64672 1", support: "CD", confiance: "haute" },
@@ -158,8 +114,8 @@ beforeEach(() => {
   TOM = nouvelId(); JULIEN = nouvelId();
   tables = {
     ACCES: {
-      [TOM]: { Identifiant: "tom", "Prénom": ["Tom"], Actif: true, Admin: true },
-      [JULIEN]: { Identifiant: "julien", "Prénom": ["Julien"], Actif: true },
+      [TOM]: { Identifiant: "tom", Actif: true, Admin: true },
+      [JULIEN]: { Identifiant: "julien", Actif: true },
     },
     COMPTEURS: {}, ALBUMS: {}, ARTISTES: {}, EXEMPLAIRES_MUSIQUE: {},
   };
@@ -333,18 +289,18 @@ test("les éditions vidéo passent après les CD", async () => {
   assert.deepEqual(candidats.map((c) => c.titre), ["Concert (CD)"]);
 });
 
-test("import groupé : 10 CD en une poignée d'appels Airtable", async () => {
+test("import groupé : 10 CD en une poignée de requêtes", async () => {
   // 10 éditions différentes de 2 albums : 2 albums, 1 artiste, 10 exemplaires (doublons confirmés)
   const elements = Array.from({ length: 10 }, (_, i) => ({ releaseId: i % 2 ? REL_BREL_FR : REL_BO, support: "CD", doublon: true }));
-  const avant = _interne.appelsAirtable();
+  const avant = base.appels;
   const { resultats } = lire(await appel("musique-importer", { elements }));
-  const appels = _interne.appelsAirtable() - avant;
+  const appels = base.appels - avant;
   assert.deepEqual(resultats.map((r) => r.statut), ["album_et_exemplaire", "album_et_exemplaire", ...Array(8).fill("exemplaire")]);
   assert.equal(Object.keys(tables.ALBUMS).length, 2);
   assert.equal(Object.keys(tables.ARTISTES).length, 2);
   assert.equal(Object.keys(tables.EXEMPLAIRES_MUSIQUE).length, 10);
-  // session 1 + albums existants 1 + artistes 1 + création artistes 1 + albums 1 + exemplaires 1
-  assert.ok(appels <= 6, `${appels} appels Airtable`);
+  // session 1 + albums existants 1 + artistes 1, puis 2 requêtes (écrire, relire) pour les artistes, les albums et les exemplaires
+  assert.ok(appels <= 9, `${appels} requêtes`);
 });
 
 test("dans un même lot, le 2e exemplaire du même support est un doublon sans confirmation", async () => {

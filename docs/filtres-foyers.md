@@ -1,6 +1,6 @@
 # Filtres « NAS » et « mon foyer »
 
-Statut : **code testé localement** (Airtable, Neon et OpenAI simulés, interface vérifiée dans un navigateur avec une API simulée). **Rien n'est déployé.**
+Statut : **code testé localement** (Neon et OpenAI simulés, interface vérifiée dans un navigateur avec une API simulée). **Rien n'est déployé.**
 
 ## Ce que voit la famille
 

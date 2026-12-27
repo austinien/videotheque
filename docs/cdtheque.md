@@ -5,9 +5,7 @@ Historique :
 - 20 déc. 2026, PR 16 : ajout par photo (code-barres, pochette, tranches). Déployé et fusionné.
 - PR suivante : photo de plusieurs CD avec cases à cocher et « Ajouter la sélection » ; relance automatique quand MusicBrainz répond « occupé » ; bouton « Réessayer » ; éditions DVD reléguées derrière les CD. Demande un nouveau déploiement Scaleway.
 
-Statut : **code testé localement**. La fonction Scaleway a des tests automatisés, avec MusicBrainz et Airtable simulés. L'écran a été testé dans un navigateur, en clair et en sombre, avec une API simulée. **Rien n'est déployé, et aucun appel réel à MusicBrainz n'a encore été fait** : le format des réponses vient de la documentation MusicBrainz et reste à confirmer au premier essai.
-
-Les **tables Airtable sont déjà créées** (20 déc. 2026). Les tables films (FILMS, EXEMPLAIRES, PERSONNES, GENRES, AVIS) ne sont pas touchées.
+Statut : **code testé localement**. La fonction Scaleway a des tests automatisés, avec MusicBrainz simulé et un Postgres en mémoire. L'écran a été testé dans un navigateur, en clair et en sombre, avec une API simulée. **Rien n'est déployé, et aucun appel réel à MusicBrainz n'a encore été fait** : le format des réponses vient de la documentation MusicBrainz et reste à confirmer au premier essai.
 
 Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
 
@@ -25,29 +23,29 @@ Aucun secret n'est nécessaire : MusicBrainz est public et sans clé.
   - Sinon (iPhone, code-barres absent ou inconnu), la photo est envoyée à OpenAI (`store: false`), qui lit le titre, l'artiste et le code-barres s'il est net. Ça marche pour une pochette, le dos d'un boîtier ou une rangée de tranches (15 disques maximum par photo). Pour chaque disque, MusicBrainz propose jusqu'à 3 albums.
   - Pour chaque disque, le premier album proposé est coché, sauf s'il est déjà dans la CDthèque avec le même support. On décoche ou on coche un autre album, on change le support du disque si besoin, puis on clique sur **Ajouter la sélection**. L'envoi se fait par paquets de 5.
   - Un disque que MusicBrainz n'a pas pu chercher a un bouton **🔁 Réessayer**.
-  - La photo n'est stockée nulle part. Rien n'est écrit dans Airtable avant le clic sur « Ajouter ».
+  - La photo n'est stockée nulle part. Rien n'est enregistré avant le clic sur « Ajouter ».
 - **Ajouter un CD** (Admin seulement) : on tape un titre (avec l'artiste si besoin) ou les chiffres du code-barres. MusicBrainz propose jusqu'à 8 albums, avec leur pochette, en privilégiant une édition CD française. Il signale aussi ce qui est déjà dans la CDthèque. Un clic sur « Ajouter » crée l'album et son exemplaire.
 - Doublons :
   - un album est reconnu par son ID MusicBrainz de « release group » (toutes ses éditions confondues) ;
   - si un exemplaire du même support existe déjà, il faut un second clic pour confirmer un 2e exemplaire.
 
-## Tables Airtable
+## Tables
 
-Depuis le 20 déc., la musique vit dans une **base séparée « Ma CDthèque »** (`appyPiZ4oh3sOg7CV`), pour ne pas épuiser les 1 000 enregistrements de la base films (offre gratuite). La fonction la trouve grâce à la variable `AIRTABLE_BASE_MUSIQUE`. Sans cette variable, elle utilise la base films comme avant. Voir [limites-airtable.md](limites-airtable.md).
+Dans Neon, comme les films : voir [neon.md](neon.md).
 
 | Table | Contenu |
 |---|---|
-| ARTISTES | Nom, ID MusicBrainz, Albums (lien) |
+| ARTISTES | Nom, ID MusicBrainz |
 | ALBUMS | Titre, Artistes (lien), Année, Pochette, Genres, Type (Album, Compilation, Live, Single / EP, Bande originale), Label, Pistes, Durée (min), Tags / ambiance, Résumé IA, ID MusicBrainz, ID Deezer, À vérifier, Exemplaires (lien) |
 | EXEMPLAIRES_MUSIQUE | Exemplaire, Album (lien), Support (CD, Vinyle, Coffret CD, Cassette, SACD), Édition, Code-barres, ID MusicBrainz release, Emplacement, Prêté à, Notes |
 
 - **Genres** : MusicBrainz donne des genres anglais très détaillés (« art rock », « chanson française »…). Ils sont ramenés à la liste du champ, et le reste est ignoré.
 - **Tags / ambiance** et **Résumé IA** restent vides pour l'instant. Ils serviront à l'étape « recherche en langage naturel ».
-- **Pochette** : l'adresse Cover Art Archive est donnée à Airtable, qui télécharge l'image lui-même.
+- **Pochette** : adresse de l'image (Cover Art Archive ou Deezer).
 
 ## Routes de la fonction Scaleway
 
-| Route | Qui | Écrit dans Airtable ? |
+| Route | Qui | Écrit dans la base ? |
 |---|---|---|
 | `GET /musique-catalogue` | tout membre connecté | Non |
 | `POST /musique-chercher` `{q, artiste?}` | Admin | Non |
@@ -60,7 +58,7 @@ MusicBrainz compte cette limite **par adresse IP**. Or les fonctions Scaleway pa
 
 **Depuis le 20 déc.**, c'est le navigateur qui interroge MusicBrainz, depuis l'adresse IP de la maison, à 1 requête par seconde :
 - la recherche, les codes-barres et les fiches complètes à l'import passent tous par le navigateur ;
-- la fonction Scaleway ne fait plus que trier les résultats, repérer les doublons (route `POST /musique-candidats`) et écrire dans Airtable ;
+- la fonction Scaleway ne fait plus que trier les résultats, repérer les doublons (route `POST /musique-candidats`) et écrire dans la base ;
 - elle ne garde des fiches envoyées que les champs utiles, raccourcis et vérifiés. Ces routes sont réservées aux admins ;
 - si MusicBrainz ne répond pas au navigateur, l'app repasse automatiquement par l'ancienne recherche côté serveur.
 
@@ -78,8 +76,6 @@ Pour la photo, `rechercher:false` demande au serveur de seulement lire la photo,
 - MusicBrainz et Cover Art Archive : gratuits.
 - Recherche par titre ou code-barres tapé, et code-barres lu par le téléphone : aucun appel OpenAI.
 - Lecture de photo par OpenAI : même modèle (`OPENAI_MODELE_VISION`) et **même quota journalier** (`PHOTOS_QUOTA_JOUR`, compteur partagé avec les photos de films). Le nombre de jetons s'affiche à l'écran.
-- Airtable : 1 album = 1 à 3 enregistrements (album, exemplaire, artiste s'il est nouveau), dans la base « Ma CDthèque ».
-- Appels API Airtable : un ajout de 10 CD coûte environ 5 appels (lectures groupées, puis créations par lots de 10), au lieu d'environ 40 avant.
 
 ## Mise en place (écran par écran, avec captures si l'interface diffère)
 
@@ -93,7 +89,7 @@ Pour la photo, `rechercher:false` demande au serveur de seulement lire la photo,
 3. **Premier essai** :
    - Onglet 🎵, puis « Ajouter un CD ».
    - Essaie avec un code-barres, puis avec un titre et un artiste.
-   - Ajoute 1 ou 2 CD, puis vérifie ALBUMS, ARTISTES et EXEMPLAIRES_MUSIQUE dans Airtable, en particulier que la pochette s'est bien téléchargée.
+   - Ajoute 1 ou 2 CD, puis vérifie ALBUMS, ARTISTES et EXEMPLAIRES_MUSIQUE dans Neon.
 
 Si tu fusionnes la PR avant de déployer Scaleway, l'onglet Musique affiche simplement « Route inconnue ». Rien d'autre n'est cassé.
 

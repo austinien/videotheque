@@ -4,7 +4,6 @@
 // Variables d'environnement (non secrètes) :
 //   ALLOWED_ORIGIN      ex. https://austinien.github.io (sans / final)
 //   GOOGLE_CLIENT_ID    ID client OAuth Web (public)
-//   AIRTABLE_BASE_ID    ex. appXXXXXXXXXXXXXX
 //   SESSION_JOURS       durée de session, défaut 30
 //   RECO_QUOTA_JOUR     recommandations par membre et par jour, défaut 20
 //   RECO_QUOTA_TOTAL    recommandations par jour pour toute la famille, défaut 60
@@ -14,14 +13,10 @@
 //   OPENAI_MODELE_TEXTE   modèle des tags / résumés à l'import, défaut gpt-6-luna
 //   OPENAI_MODELE_RECO    modèle des recommandations, défaut = OPENAI_MODELE_TEXTE
 //   OPENAI_EFFORT_RECO    réflexion de l'IA avant de recommander : none, low, medium… défaut low (medium est bien plus lent)
-//   RECO_MOTEUR         « make » pour revenir à l'ancien scénario Make (défaut : la fonction elle-même)
-//   STOCKAGE            « neon » pour lire et écrire les films dans Neon (défaut : Airtable). Voir docs/neon.md
 // Secrets :
-//   NEON_DATABASE_URL   adresse de connexion Neon (postgresql://…), utilisée par la copie et par STOCKAGE=neon
+//   NEON_DATABASE_URL   adresse de connexion Neon (postgresql://…), où vivent toutes les données. Voir docs/neon.md
 //   SESSION_SECRET      >= 32 caractères aléatoires (signature des jetons)
-//   AIRTABLE_TOKEN      jeton personnel Airtable limité à la base
-//   MAKE_RECOMMANDATION_URL  (seulement si RECO_MOTEUR=make ou sans OPENAI_API_KEY)
-//   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour l'import des photos
+//   OPENAI_API_KEY      clé OpenAI restreinte (Responses), pour les recommandations et l'import des photos
 //   TMDB_TOKEN          jeton de lecture TMDb (v4 « API Read Access Token »)
 //   OMDB_API_KEY        clé OMDb (gratuite, 1000 appels/jour) pour les notes IMDb et Metacritic
 // CDthèque (aucun secret : MusicBrainz est public et sans clé) :
@@ -37,7 +32,7 @@ const DEMANDE_MAX = 500;
 const TABLE_ACCES = "ACCES";
 const TABLE_COMPTEURS = "COMPTEURS";
 const F = {
-  // noms des champs Airtable (table ACCES)
+  // noms des champs (table ACCES)
   identifiant: "Identifiant",
   prenom: "Prénom",
   actif: "Actif",
@@ -94,16 +89,9 @@ async function handle(event) {
 
     // ----- Routes protégées : le membre vient TOUJOURS de la session -----
     const session = await verifierSession(headers["authorization"]);
-    if (route === "session" && methode === "GET") return json(200, { membre: { ...profilPublic(session.acces), ...(copieNeonPossible(session) ? { copieNeon: true } : {}) } });
-    if (route === "copier-vers-neon" && methode === "POST") return json(200, await copierVersNeon(session, lireCorps(event)));
+    if (route === "session" && methode === "GET") return json(200, { membre: profilPublic(session.acces) });
     if (route === "deconnexion" && methode === "POST") return json(200, await deconnexion(session, lireCorps(event)));
-    if (route === "recommandation" && methode === "POST") {
-      const reco = await recommander(session, lireCorps(event));
-      // Ancien moteur Make : texte brut, renvoyé tel quel.
-      if (reco.texte !== undefined)
-        return { statusCode: 200, headers: { ...cors, "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }, body: reco.texte };
-      return json(200, reco);
-    }
+    if (route === "recommandation" && methode === "POST") return json(200, await recommander(session, lireCorps(event)));
     if (route === "analyser-photo" && methode === "POST")
       return json(200, await analyserPhoto(session, lireCorps(event, PHOTO_CORPS_MAX)));
     if (route === "chercher-tmdb" && methode === "POST") return json(200, await chercherTmdb(session, lireCorps(event)));
@@ -132,7 +120,7 @@ async function handle(event) {
 }
 
 function verifierConfiguration() {
-  const manquants = ["ALLOWED_ORIGIN", "AIRTABLE_BASE_ID", "AIRTABLE_TOKEN", "SESSION_SECRET", ...(surNeon() ? ["NEON_DATABASE_URL"] : [])].filter((k) => !env(k));
+  const manquants = ["ALLOWED_ORIGIN", "SESSION_SECRET", "NEON_DATABASE_URL"].filter((k) => !env(k));
   if (manquants.length) {
     console.error("Configuration incomplète :", manquants.join(", "));
     throw new HttpError(500, "Passerelle mal configurée");
@@ -169,40 +157,13 @@ function lireCorps(event, max = 4096) {
   }
 }
 
-// ---------- Airtable ----------
-// Offre gratuite : 1 000 appels API par mois pour tout l'espace de travail. Chaque appel compte :
-// on regroupe les créations par 10 (maximum d'Airtable) et on garde quelques lectures en cache.
-// `base` : base des films par défaut ; la CDthèque a sa propre base (AIRTABLE_BASE_MUSIQUE).
-let appelsAirtable = 0; // compteur pour les tests et les journaux
-async function airtable(method, chemin, corps, base = env("AIRTABLE_BASE_ID")) {
-  if (surNeon()) {
-    const [table, id] = chemin.split("?")[0].split("/").map(decodeURIComponent);
-    if (NEON_TABLES[table] || table === TABLE_GENRES) return commeAirtable(method, table, id, new URLSearchParams(chemin.split("?")[1] || ""), corps);
-  }
-  appelsAirtable++;
-  const url = `https://api.airtable.com/v0/${encodeURIComponent(base)}/${chemin}`;
-  const r = await fetch(url, {
-    method,
-    headers: { Authorization: `Bearer ${env("AIRTABLE_TOKEN")}`, "Content-Type": "application/json" },
-    body: corps ? JSON.stringify(corps) : undefined,
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!r.ok) {
-    console.error("Airtable", method, chemin.split("?")[0], r.status);
-    if (r.status === 429) throw new HttpError(503, "Airtable : limite d'appels atteinte, réessaie plus tard");
-    throw new Error("Airtable " + r.status);
-  }
-  return r.json();
-}
-
 // ---------- Neon (Postgres) ----------
-// Avec STOCKAGE=neon, toutes les tables vivent dans Neon : films, accès et CDthèque.
-// Le reste du code ne change pas : commeAirtable() répond dans le format d'Airtable
-// (mêmes noms de champs, liens en listes d'identifiants, champs vides absents).
-// Les identifiants « rec… » d'Airtable sont conservés par la copie ; les nouveaux commencent par « recNEON ».
-const surNeon = () => env("STOCKAGE") === "neon";
+// Toutes les données vivent dans Neon : films, accès et CDthèque.
+// Les fiches circulent dans le code sous la forme { id, createdTime, fields } : liens en listes
+// d'identifiants, champs vides absents.
+// Identifiants : « rec » + 14 caractères ; ceux créés par l'app commencent par « recNEON ».
 
-// Champs par table : type SQL, et `forme` quand Airtable utilise une liste pour une valeur unique.
+// Champs par table : type SQL, et `forme` quand une valeur unique est présentée en liste dans la fiche.
 const NEON_TABLES = {
   MEMBRES: { "Prénom": { sql: "text" }, "Foyer": { sql: "text" } },
   FILMS: {
@@ -255,22 +216,8 @@ const texteSql = (v) => `'${v.replace(/'/g, "''")}'`;
 const colonnesNeon = (table) => Object.entries(NEON_TABLES[table]).filter(([, d]) => d.sql).map(([c]) => c);
 const nouvelIdNeon = () => "recNEON" + crypto.randomBytes(5).toString("hex");
 
-// La colonne Foyer est arrivée après la copie des films : ajoutée au premier enregistrement d'un foyer.
+// La colonne Foyer est arrivée après les autres : ajoutée au premier enregistrement d'un foyer.
 const COLONNE_FOYER = `alter table "MEMBRES" add column if not exists "Foyer" text`;
-
-function creationTables() {
-  const tables = Object.entries(NEON_TABLES).map(([table, champs]) =>
-    `create table if not exists ${nomSql(table)} (id text primary key default ('recNEON' || substr(md5(random()::text), 1, 10)), ` +
-    Object.entries(champs).filter(([, d]) => d.sql).map(([c, d]) => `${nomSql(c)} ${d.sql}`).join(", ") +
-    `, "Créé le" timestamptz not null default now())`);
-  return [
-    ...tables,
-    COLONNE_FOYER,
-    `create index if not exists exemplaires_film on "EXEMPLAIRES" ("Film")`,
-    `create index if not exists exemplaires_musique_album on "EXEMPLAIRES_MUSIQUE" ("Album")`,
-    `create unique index if not exists avis_membre_film on "AVIS" ("Membre", "Film")`,
-  ];
-}
 
 // Requêtes SQL par HTTPS (même protocole que le pilote officiel @neondatabase/serverless).
 // Une liste de requêtes s'exécute dans une seule transaction. Renvoie les lignes de chaque requête.
@@ -301,7 +248,7 @@ async function neon(requetes) {
   return (await r.json()).results.map((x) => x.rows);
 }
 
-// Formule Airtable → condition SQL. Ne connaît que les formes utilisées dans ce fichier ; le reste est refusé.
+// Formule de filtre ({Champ}="valeur", AND, OR, NOT, LOWER, RECORD_ID) → condition SQL. Ne connaît que les formes utilisées dans ce fichier ; le reste est refusé.
 function formuleVersSql(formule, table, params) {
   let i = 0;
   const lire = (re) => {
@@ -344,7 +291,7 @@ function formuleVersSql(formule, table, params) {
   return sql;
 }
 
-// Champs au format Airtable → colonnes (liens à une seule valeur, adresse d'image).
+// Champs d'une fiche → colonnes (liens à une seule valeur, adresse d'image).
 function versColonnes(table, fields) {
   const out = {};
   for (const [c, v] of Object.entries(fields)) {
@@ -358,7 +305,7 @@ function versColonnes(table, fields) {
   return out;
 }
 
-// Ligne Neon → enregistrement Airtable : champs vides absents, comme dans l'API d'Airtable.
+// Ligne Neon → fiche : champs vides absents.
 function versEnregistrement(table, ligne) {
   const { id, createdTime, fields } = JSON.parse(ligne.j);
   const out = {};
@@ -380,165 +327,59 @@ const insertionSql = (table) => {
   return `insert into ${nomSql(table)} (${cols}) select ${cols} from jsonb_populate_recordset(null::${nomSql(table)}, $1::jsonb)`;
 };
 
-async function commeAirtable(method, table, id, q, corps) {
-  // Pas de table GENRES dans Neon : les genres sont écrits en clair dans FILMS, l'identifiant d'un genre est son nom.
-  if (table === TABLE_GENRES) {
-    if (method !== "GET" || id) throw new Error("GENRES est en lecture seule");
-    const [lignes] = await neon([[`select distinct unnest("Genres") as g from "FILMS" order by g`]]);
-    return { records: lignes.map(({ g }) => ({ id: g, fields: { Genre: g } })) };
-  }
-  const relire = async (ids) => {
-    const [lignes] = await neon([[`select ${lectureSql(table)} from ${nomSql(table)} t where t.id in (select jsonb_array_elements_text($1::jsonb))`, [JSON.stringify(ids)]]]);
-    const parId = new Map(lignes.map((l) => versEnregistrement(table, l)).map((r) => [r.id, r]));
-    if (ids.some((x) => !parId.has(x))) throw new Error("Neon 404");
-    return ids.map((x) => parId.get(x));
-  };
-  if (method === "GET" && id) return (await relire([id]))[0];
-  if (method === "GET") {
-    const params = [];
-    const formule = q.get("filterByFormula");
-    const champs = q.getAll("fields[]");
-    const ou = formule ? ` where ${formuleVersSql(formule, table, params)}` : "";
-    const max = Number(q.get("maxRecords")) || 0;
-    const [lignes] = await neon([[`select ${lectureSql(table, champs.length ? champs : null)} from ${nomSql(table)} t${ou} order by t."Créé le", t.id${max ? ` limit ${Math.trunc(max)}` : ""}`, params]]);
-    return { records: lignes.map((l) => versEnregistrement(table, l)) };
-  }
-  if (method === "DELETE" && id) {
-    await neon([[`delete from ${nomSql(table)} where id = $1`, [id]]]);
-    return { id, deleted: true };
-  }
-  if (method === "POST") {
-    // Une milliseconde d'écart entre les lignes d'un lot : elles gardent leur ordre à la lecture.
-    const base = Date.now();
-    const lignes = (corps.records || [corps]).map((r, i) => ({ ...versColonnes(table, r.fields), id: nouvelIdNeon(), "Créé le": new Date(base + i).toISOString() }));
-    await neon([[insertionSql(table), [JSON.stringify(lignes)]]]);
-    const recs = await relire(lignes.map((l) => l.id));
-    return corps.records ? { records: recs } : recs[0];
-  }
-  if (method === "PATCH") {
-    const maj = (id ? [{ id, fields: corps.fields }] : corps.records).map((r) => ({ id: r.id, cols: versColonnes(table, r.fields) }));
-    await neon(maj.filter((m) => Object.keys(m.cols).length).map((m) => {
-      const cols = Object.keys(m.cols).map(nomSql);
-      return [`update ${nomSql(table)} t set ${cols.map((c) => `${c} = n.${c}`).join(", ")} from jsonb_populate_record(null::${nomSql(table)}, $1::jsonb) n where t.id = $2`, [JSON.stringify(m.cols), m.id]];
-    }));
-    const recs = await relire(maj.map((m) => m.id));
-    return id ? recs[0] : { records: recs };
-  }
-  throw new Error("Méthode non prise en charge : " + method);
+// ----- Lecture et écriture des fiches -----
+async function lireFiches(table, ids) {
+  const [lignes] = await neon([[`select ${lectureSql(table)} from ${nomSql(table)} t where t.id in (select jsonb_array_elements_text($1::jsonb))`, [JSON.stringify(ids)]]]);
+  const parId = new Map(lignes.map((l) => versEnregistrement(table, l)).map((r) => [r.id, r]));
+  if (ids.some((x) => !parId.has(x))) throw new Error("Neon 404");
+  return ids.map((x) => parId.get(x));
+}
+const lireFiche = async (table, id) => (await lireFiches(table, [id]))[0];
+
+// Toutes les fiches qui passent le filtre ("" = toutes), dans l'ordre de création. max = 0 : pas de limite.
+async function chercherTout(table, formule, champs, max = 0) {
+  const params = [];
+  const ou = formule ? ` where ${formuleVersSql(formule, table, params)}` : "";
+  const [lignes] = await neon([[`select ${lectureSql(table, champs)} from ${nomSql(table)} t${ou} order by t."Créé le", t.id${max ? ` limit ${Math.trunc(max)}` : ""}`, params]]);
+  return lignes.map((l) => versEnregistrement(table, l));
+}
+const chercher = (table, formule, max = 1) => chercherTout(table, formule, null, max);
+
+// Crée plusieurs fiches en une requête. Les renvoie dans l'ordre.
+async function creerLot(table, listeFields) {
+  if (!listeFields.length) return [];
+  // Une milliseconde d'écart entre les lignes d'un lot : elles gardent leur ordre à la lecture.
+  const debut = Date.now();
+  const lignes = listeFields.map((fields, i) => ({ ...versColonnes(table, fields), id: nouvelIdNeon(), "Créé le": new Date(debut + i).toISOString() }));
+  await neon([[insertionSql(table), [JSON.stringify(lignes)]]]);
+  return lireFiches(table, lignes.map((l) => l.id));
+}
+const creer = async (table, fields) => (await creerLot(table, [fields]))[0];
+
+// Modifie plusieurs fiches dans une seule transaction. maj : [{ id, fields }].
+async function modifierLot(table, maj) {
+  const colonnes = maj.map((m) => ({ id: m.id, cols: versColonnes(table, m.fields) })).filter((m) => Object.keys(m.cols).length);
+  await neon(colonnes.map(({ id, cols }) => [
+    `update ${nomSql(table)} t set ${Object.keys(cols).map(nomSql).map((c) => `${c} = n.${c}`).join(", ")} from jsonb_populate_record(null::${nomSql(table)}, $1::jsonb) n where t.id = $2`,
+    [JSON.stringify(cols), id],
+  ]));
+}
+async function modifier(table, id, fields) {
+  await modifierLot(table, [{ id, fields }]);
+  return lireFiche(table, id);
 }
 
-// ----- Copie Airtable → Neon (administrateur, tant que STOCKAGE n'est pas « neon ») -----
-// POST /copier-vers-neon {}                → crée les tables, les vide, renvoie la première étape
-// POST /copier-vers-neon { table, offset } → copie 100 enregistrements, renvoie l'étape suivante (ou null)
-// Airtable est seulement lu. Relancer la copie repart de zéro.
-const COPIE_ORDRE = ["MEMBRES", "FILMS", "EXEMPLAIRES", "AVIS", "ACCES"]; // une table liée vient après sa cible
-const copieNeonPossible = (session) => !surNeon() && !!env("NEON_DATABASE_URL") && !!session.acces.fields[F.admin];
+const supprimer = (table, id) => neon([[`delete from ${nomSql(table)} where id = $1`, [id]]]);
 
-async function copierVersNeon(session, corps) {
-  exigerAdmin(session);
-  if (surNeon()) throw new HttpError(409, "L'app utilise déjà Neon : la copie effacerait les nouvelles données");
-  if (!env("NEON_DATABASE_URL")) throw new HttpError(503, "Adresse Neon non configurée");
-
-  if (corps.table === undefined) {
-    await neon(creationTables().map((x) => [x]));
-    // La CDthèque n'est pas concernée par cette copie : ses tables ne sont jamais vidées.
-    // Des lignes « recNEON » = l'app a déjà écrit dans Neon : on ne les efface pas.
-    const [neuves] = await neon([[COPIE_ORDRE.map((t) => `select id from ${nomSql(t)} where id like 'recNEON%'`).join(" union all ") + " limit 1"]]);
-    if (neuves.length) throw new HttpError(409, "Neon contient déjà des ajouts faits par l'app : copie refusée pour ne pas les effacer");
-    await neon([[`truncate ${[...COPIE_ORDRE, TABLE_COMPTEURS].map(nomSql).join(", ")}`]]);
-    return { suite: { table: COPIE_ORDRE[0] } };
-  }
-
-  const { table, offset } = corps;
-  if (!COPIE_ORDRE.includes(table) || (offset !== undefined && (typeof offset !== "string" || !/^[\w/]{1,200}$/.test(offset)))) throw new HttpError(400, "Étape de copie invalide");
-  const q = new URLSearchParams({ pageSize: "100" });
-  if (offset) q.set("offset", offset);
-  const page = await airtable("GET", `${encodeURIComponent(table)}?${q}`);
-  let recs = page.records || [];
-  const lus = recs.length;
-  // Les avis vides (sans film ou sans membre) ne veulent rien dire : absence d'avis = non vu.
-  if (table === "AVIS") recs = recs.filter((r) => (r.fields[FA.membre] || []).length && (r.fields[FA.film] || []).length);
-
-  let affiches = new Map();
-  let nomGenre = new Map();
-  if (table === "FILMS") {
-    const genres = await enCache("copie:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"]));
-    nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
-    affiches = await affichesTmdb(recs);
-  }
-  const lignes = recs.map((r) => {
-    const f = {};
-    for (const c of colonnesNeon(table)) if (r.fields[c] !== undefined) f[c] = r.fields[c];
-    if (table === "FILMS") {
-      f[FF.genres] = (f[FF.genres] || []).map((g) => nomGenre.get(g)).filter(Boolean);
-      // Les adresses d'images d'Airtable expirent en quelques heures : on garde celle de TMDb.
-      f[FF.affiche] = affiches.has(r.id) ? [{ url: affiches.get(r.id) }] : null;
-    }
-    return { ...versColonnes(table, f), id: r.id, "Créé le": r.createdTime || new Date().toISOString() };
-  });
-  if (lignes.length) await neon([[insertionSql(table), [JSON.stringify(lignes)]]]);
-
-  const suivante = COPIE_ORDRE[COPIE_ORDRE.indexOf(table) + 1];
-  const suite = page.offset ? { table, offset: page.offset } : suivante ? { table: suivante } : null;
-  const reponse = { table, copies: lignes.length, ignores: lus - lignes.length, sansAffiche: table === "FILMS" ? lignes.length - affiches.size : 0, suite };
-  if (!suite) {
-    const [[c]] = await neon([[`select ${COPIE_ORDRE.map((t) => `(select count(*) from ${nomSql(t)})::text as ${nomSql(t)}`).join(", ")}`]]);
-    reponse.dansNeon = Object.fromEntries(Object.entries(c).map(([t, v]) => [t, Number(v)]));
-  }
-  return reponse;
+// Genres présents dans la collection (écrits en clair dans FILMS).
+async function nomsDesGenres() {
+  const [lignes] = await neon([[`select distinct unnest("Genres") as g from "FILMS" order by g`]]);
+  return lignes.map((l) => l.g);
 }
 
-// Affiche actuelle de chaque film sur TMDb, 10 demandes à la fois. Map(id de la fiche → adresse).
-async function affichesTmdb(recs) {
-  const res = new Map();
-  const file = recs.filter((r) => Number.isInteger(r.fields[FF.idTmdb]));
-  const travailler = async () => {
-    for (let r; (r = file.shift()); ) {
-      try {
-        const d = await tmdb(`${r.fields[FF.type] === TYPE_SERIE ? "tv" : "movie"}/${r.fields[FF.idTmdb]}`, { language: "fr-FR" });
-        if (d && d.poster_path) res.set(r.id, afficheUrl(d.poster_path, "w500"));
-      } catch (e) {
-        console.error("Affiche TMDb", r.id, e.message);
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: 10 }, travailler));
-  return res;
-}
-
-// Échappe une valeur pour une formule Airtable entre guillemets doubles.
+// Valeur entre guillemets doubles pour une formule de filtre.
 function chaineFormule(v) {
   return '"' + String(v).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-}
-
-async function chercher(table, formule, max = 1, base) {
-  const q = new URLSearchParams({ filterByFormula: formule, maxRecords: String(max) });
-  const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`, undefined, base);
-  return data.records || [];
-}
-
-async function modifier(table, id, fields, base) {
-  return airtable("PATCH", `${encodeURIComponent(table)}/${encodeURIComponent(id)}`, { fields, typecast: true }, base);
-}
-
-async function creer(table, fields, base) {
-  return airtable("POST", encodeURIComponent(table), { fields, typecast: true }, base);
-}
-
-// Crée plusieurs enregistrements, 10 par appel (au lieu d'un appel chacun). Renvoie les enregistrements dans l'ordre.
-async function creerLot(table, listeFields, base) {
-  const out = [];
-  for (let i = 0; i < listeFields.length; i += 10) {
-    const data = await airtable("POST", encodeURIComponent(table), { records: listeFields.slice(i, i + 10).map((fields) => ({ fields })), typecast: true }, base);
-    out.push(...(data.records || []));
-  }
-  return out;
-}
-
-// Modifie plusieurs enregistrements, 10 par appel. maj : [{ id, fields }].
-async function modifierLot(table, maj, base) {
-  for (let i = 0; i < maj.length; i += 10)
-    await airtable("PATCH", encodeURIComponent(table), { records: maj.slice(i, i + 10), typecast: true }, base);
 }
 
 // Petit cache en mémoire (il ne vit que tant que la fonction reste chaude) : clé → { valeur, expire }.
@@ -552,9 +393,8 @@ async function enCache(cle, dureeMs, calcul) {
 }
 const oublier = (prefixe) => { for (const k of [...cache.keys()]) if (k.startsWith(prefixe)) cache.delete(k); };
 
-// Valeur d'un champ Acteurs / Réalisateurs : texte « A, B » (nouveau format) ou liste (ancien lien PERSONNES).
-const nomsPersonnes = (v) =>
-  Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split(",").map((x) => x.trim()).filter(Boolean) : [];
+// Champ Acteurs / Réalisateurs : texte « A, B » → liste.
+const nomsPersonnes = (v) => (v || "").split(",").map((x) => x.trim()).filter(Boolean);
 const texteChamp = (v) => (Array.isArray(v) ? String(v[0] ?? "") : v == null ? "" : String(v));
 
 function profilPublic(rec) {
@@ -628,7 +468,7 @@ async function verifierSession(authorization) {
   // « Déconnecter tous mes appareils » vide ce cache ; une autre instance peut garder l'ancienne fiche au plus 60 s.
   let acces;
   try {
-    acces = await enCache(`acces:${p.r}`, 60000, () => airtable("GET", `${encodeURIComponent(TABLE_ACCES)}/${p.r}`));
+    acces = await enCache(`acces:${p.r}`, 60000, () => lireFiche(TABLE_ACCES, p.r));
   } catch (e) {
     if (String(e.message).includes("404")) throw new HttpError(401, "Session invalide");
     throw e;
@@ -739,6 +579,7 @@ async function recommander(session, corps) {
   const demande = typeof corps.demande === "string" ? corps.demande.trim() : "";
   if (demande.length < 3 || demande.length > DEMANDE_MAX)
     throw new HttpError(400, `La demande doit faire entre 3 et ${DEMANDE_MAX} caractères`);
+  if (!env("OPENAI_API_KEY")) throw new HttpError(503, "Recommandations non configurées");
   const jour = new Date().toISOString().slice(0, 10);
   const id = session.acces.fields[F.identifiant];
   const quotaMembre = Number(env("RECO_QUOTA_JOUR", 20));
@@ -755,33 +596,13 @@ async function recommander(session, corps) {
     incrementerCompteur(`reco:total:${jour}`, cTotal),
   ]);
 
-  // Moteur par défaut : la fonction elle-même (catalogue complet + OpenAI). Make reste en secours (RECO_MOTEUR=make).
-  if (env("RECO_MOTEUR") === "make" || !env("OPENAI_API_KEY")) return recommanderViaMake(session, demande);
   // Films du NAS : choix explicite de la personne, sinon DVD / Blu-ray seulement (texte envoyé à l'IA ~2,5× plus long).
-  return recommanderInterne(session, demande, lireFiltres(corps));
+  return choisirFilms(session, demande, lireFiltres(corps));
 }
 
-async function recommanderViaMake(session, demande) {
-  if (!env("MAKE_RECOMMANDATION_URL")) throw new HttpError(503, "Recommandations non configurées");
-  // Le scénario Make existant attend `membre` = prénom (champ principal de MEMBRES).
-  // Il vient de la session, jamais du navigateur.
-  const url = new URL(env("MAKE_RECOMMANDATION_URL"));
-  url.searchParams.set("membre", texteChamp(session.acces.fields[F.prenom]));
-  url.searchParams.set("demande", demande);
-  const r = await fetch(url, { signal: AbortSignal.timeout(40000) });
-  if (!r.ok) {
-    console.error("Make recommandation", r.status);
-    throw new HttpError(502, "La vidéothèque n'a pas répondu");
-  }
-  return { texte: await r.text() };
-}
-
-// ----- Recommandation interne -----
 // 1) tout le catalogue (pas de limite à 10), genres en clair ; 2) les avis du membre de la session
 // (absence d'avis = non vu) ; 3) filtre par genre si la demande en nomme un ; 4) OpenAI choisit
-// parmi des identifiants connus ; 5) on complète avec affiche, acteurs, réalisateurs depuis Airtable.
-const TABLE_GENRES = "GENRES";
-const TABLE_PERSONNES = "PERSONNES";
+// parmi des identifiants connus ; 5) on complète avec affiche, acteurs, réalisateurs.
 const TABLE_AVIS = "AVIS";
 const FA = {
   membre: "Membre", film: "Film", vu: "Vu", note: "Note personnelle /10", date: "Date de dernier visionnage",
@@ -896,7 +717,7 @@ const SCHEMA_RECO = {
   },
 };
 
-async function recommanderInterne(session, demande, filtres) {
+async function choisirFilms(session, demande, filtres) {
   const prenom = texteChamp(session.acces.fields[F.prenom]);
   const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
   // Catalogue et genres gardés 5 min en cache (vidé par un import) ; les avis sont toujours relus.
@@ -905,18 +726,17 @@ async function recommanderInterne(session, demande, filtres) {
     enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `NOT({${FF.aVerifier}})`, champsCatalogue())),
     exemplairesParFilm(),
     membresDeMonFoyer(membreId, filtres),
-    enCache("films:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"])),
+    enCache("films:genres", 5 * 60000, nomsDesGenres),
     chercherTout(TABLE_AVIS, "", Object.values(FA)),
   ]);
   const films = filmsReco(tous, exParFilm, filtres, membresFoyer);
   if (!films.length) return { intro: "Aucun film ne passe tes filtres. Change-les dans « Filtres », en haut de la page.", films: [] };
-  const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
-  const genresDe = (f) => (f.fields[FF.genres] || []).map((id) => nomGenre.get(id)).filter(Boolean);
+  const genresDe = (f) => f.fields[FF.genres] || [];
   const avisParFilm = new Map();
   for (const a of avis) if ((a.fields[FA.membre] || []).includes(membreId)) for (const fid of a.fields[FA.film] || []) avisParFilm.set(fid, a);
 
   // Filtre par genre : uniquement s'il laisse au moins un film.
-  const { inclus, exclus } = genresDemandes(demande, [...nomGenre.values()]);
+  const { inclus, exclus } = genresDemandes(demande, genres);
   let candidats = films.filter((f) => !genresDe(f).some((g) => exclus.has(g)));
   if (inclus.size) {
     const filtres = candidats.filter((f) => genresDe(f).some((g) => inclus.has(g)));
@@ -990,24 +810,8 @@ ${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des 
   const synopsisDe = new Map(details.map((d) => [d.id, d.fields[FF.synopsis] || ""]));
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
-    return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
+    return [d.id, a ? a.url : null];
   }));
-  // Acteurs et réalisateurs : texte « Nom 1, Nom 2 » depuis la suppression de la table PERSONNES.
-  // Les anciennes fiches liées à PERSONNES (identifiants rec…) sont encore lues tant que la table existe.
-  const acteursDe = (f) => nomsPersonnes(f.fields[FF.acteurs]).slice(0, 4);
-  const realDe = (f) => nomsPersonnes(f.fields[FF.realisateurs]).slice(0, 2);
-  const idsPersonnes = [...new Set(choix.flatMap((c) => [...acteursDe(parId.get(c.id)), ...realDe(parId.get(c.id))]).filter((x) => ID_REC.test(x)))];
-  let nomPersonne = new Map();
-  if (idsPersonnes.length) {
-    try {
-      const personnes = await chercherParIds(TABLE_PERSONNES, idsPersonnes, ["Nom"]);
-      nomPersonne = new Map(personnes.map((p) => [p.id, texteChamp(p.fields.Nom)]));
-    } catch (e) {
-      console.error("PERSONNES illisible :", e.message);
-    }
-  }
-  const noms = (liste) => liste.map((x) => (ID_REC.test(x) ? nomPersonne.get(x) : x)).filter(Boolean);
-
   const [famille, proprietaires] = await Promise.all([avisFamilleDe(avis, choix.map((c) => c.id), membreId), proprietairesDe(details, filtres, membresFoyer)]);
 
   // Journal Scaleway : où part le temps (jamais la demande ni les avis).
@@ -1027,8 +831,8 @@ ${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des 
         duree: x[FF.duree] || null,
         serie: x[FF.type] === TYPE_SERIE,
         genres: genresDe(f),
-        acteurs: noms(acteursDe(f)),
-        realisateurs: noms(realDe(f)),
+        acteurs: nomsPersonnes(x[FF.acteurs]).slice(0, 4),
+        realisateurs: nomsPersonnes(x[FF.realisateurs]).slice(0, 2),
         affiche: afficheDe.get(f.id) || null,
         notes: notesPubliques(x),
         id: f.id,
@@ -1076,7 +880,6 @@ function avisPublic(a) {
 }
 
 async function avisDuMembre(membreId, filmIds, tous) {
-  // Filtre en code (les formules Airtable sur les liens renvoient des noms, pas des identifiants).
   tous = tous || (await chercherTout(TABLE_AVIS, "", Object.values(FA)));
   const parFilm = new Map();
   for (const a of tous)
@@ -1181,7 +984,6 @@ async function foyersPourInterface(session) {
 
 async function enregistrerFoyer(session, corps) {
   exigerAdmin(session);
-  if (!surNeon()) throw new HttpError(409, "Les foyers demandent la base Neon");
   const foyer = typeof corps.foyer === "string" ? corps.foyer.trim().replace(/\s+/g, " ") : null;
   if (foyer === null || foyer.length > FOYER_MAX) throw new HttpError(400, `Nom de foyer invalide (${FOYER_MAX} caractères maximum)`);
   if (!(await listeMembres()).some((m) => m.id === corps.membre)) throw new HttpError(400, "Membre inconnu");
@@ -1203,7 +1005,7 @@ async function enregistrerAvis(session, corps) {
   if (typeof film !== "string" || !ID_REC.test(film)) throw new HttpError(400, "Film invalide");
   let fiche;
   try {
-    fiche = await airtable("GET", `${encodeURIComponent(TABLE_FILMS)}/${film}`);
+    fiche = await lireFiche(TABLE_FILMS, film);
   } catch (e) {
     if (String(e.message).includes("404")) throw new HttpError(404, "Film introuvable");
     throw e;
@@ -1211,7 +1013,7 @@ async function enregistrerAvis(session, corps) {
   const existant = (await avisDuMembre(membreId, [film])).get(film) || null;
 
   if (corps.supprimer === true) {
-    if (existant) await airtable("DELETE", `${encodeURIComponent(TABLE_AVIS)}/${existant.id}`);
+    if (existant) await supprimer(TABLE_AVIS, existant.id);
     return { ok: true, monAvis: null };
   }
 
@@ -1260,7 +1062,7 @@ async function chercherFilm(session, corps) {
   const [famille, proprietaires] = await Promise.all([avisFamilleDe(tousLesAvis, ids, membreId), proprietairesDe(details, filtres, membresFoyer)]);
   const afficheDe = new Map(details.map((d) => {
     const a = (d.fields[FF.affiche] || [])[0];
-    return [d.id, a ? (a.thumbnails && a.thumbnails.large && a.thumbnails.large.url) || a.url : null];
+    return [d.id, a ? a.url : null];
   }));
   return {
     masques,
@@ -1282,8 +1084,8 @@ async function chercherFilm(session, corps) {
 // ---------- Import depuis des photos (réservé à l'administrateur) ----------
 // =====================================================================
 // 1) POST /analyser-photo { image: "data:image/jpeg;base64,..." }
-//    → OpenAI lit la photo, TMDb propose des candidats, Airtable dit ce qui existe déjà.
-//    N'écrit RIEN dans Airtable (sauf le compteur de quota).
+//    → OpenAI lit la photo, TMDb propose des candidats, la base dit ce qui existe déjà.
+//    N'écrit RIEN dans la base (sauf le compteur de quota).
 // 2) POST /importer { elements: [{ tmdbId, support, coffret?, steelbook?, edition?, emplacement?, doublon? }] }
 //    → relit TMDb côté serveur, crée le FILM si besoin (dédoublonnage par ID TMDb), puis l'EXEMPLAIRE.
 
@@ -1612,22 +1414,7 @@ async function parLots(elements, n, fn) {
   return out;
 }
 
-// ----- Airtable : ce qui existe déjà -----
-async function chercherTout(table, formule, champs, base) {
-  const recs = [];
-  let offset;
-  do {
-    const q = new URLSearchParams({ pageSize: "100" });
-    if (formule) q.set("filterByFormula", formule);
-    for (const c of champs || []) q.append("fields[]", c);
-    if (offset) q.set("offset", offset);
-    const data = await airtable("GET", `${encodeURIComponent(table)}?${q}`, undefined, base);
-    recs.push(...(data.records || []));
-    offset = data.offset;
-  } while (offset);
-  return recs;
-}
-
+// ----- Ce qui existe déjà -----
 const ouFormule = (conds) => (conds.length === 1 ? conds[0] : `OR(${conds.join(",")})`);
 
 // refs : [{ media, id }]. Renvoie Map(cleMedia → { filmId, titre, exemplaires: [{id, support, coffret}] }).
@@ -1911,7 +1698,7 @@ const champsTmdb = (d) => ({
   [FF.idTmdb]: d.id,
   [FF.affiche]: d.poster_path ? [{ url: afficheUrl(d.poster_path, "w500") }] : undefined,
   [FF.genres]: (d.genres || []).map((g) => g.name),
-  // Texte « Nom 1, Nom 2 » : plus de fiche PERSONNES (offre gratuite limitée à 1 000 enregistrements).
+  // Texte « Nom 1, Nom 2 ».
   [FF.realisateurs]: ((d.credits && d.credits.crew) || []).filter((c) => c.job === "Director").map((c) => c.name).join(", ") || undefined,
   [FF.acteurs]: ((d.credits && d.credits.cast) || []).slice(0, 5).map((c) => c.name).join(", ") || undefined,
 });
@@ -1956,7 +1743,7 @@ async function importer(session, corps) {
     if (!film && !aCreer.has(cle)) aCreer.set(cle, null);
   }
 
-  // 2) Détails TMDb (+ tags IA) des nouveaux films, puis création groupée (10 fiches par appel Airtable).
+  // 2) Détails TMDb (+ tags IA) des nouveaux films, puis création groupée.
   const echecs = new Map(); // cle → message
   const nouveaux = [];
   for (const cle of aCreer.keys()) {
@@ -2001,7 +1788,7 @@ async function importer(session, corps) {
     for (const n of nouveaux) echecs.set(n.cle, "Erreur d'import");
   }
 
-  // 3) Exemplaires, eux aussi 10 par appel.
+  // 3) Exemplaires, eux aussi groupés.
   const prets = exemplaires.filter((x) => !echecs.has(x.cle));
   for (const x of exemplaires) if (echecs.has(x.cle)) resultats[x.k] = { tmdbId: x.e.tmdbId, statut: "erreur", message: echecs.get(x.cle) };
   try {
@@ -2141,7 +1928,7 @@ async function mettreAJourNotes(session) {
   const lot = aFaire.slice(0, NOTES_LOT);
   const jour = new Date().toISOString().slice(0, 10);
   let misAJour = 0, sansNote = 0, quota = null;
-  const majs = []; // écrites ensemble à la fin, 10 par appel Airtable
+  const majs = []; // écrites ensemble à la fin
 
   for (const f of lot) {
     try {
@@ -2191,9 +1978,6 @@ async function mettreAJourNotes(session) {
 // ne garde que les champs utiles, raccourcis et vérifiés (identifiants, code-barres, genres, adresses de pochette).
 
 const TABLE_ALBUMS = "ALBUMS";
-// Sur Airtable, la CDthèque a sa propre base (offre gratuite : 1 000 enregistrements par base). Sans effet avec STOCKAGE=neon.
-// Sans AIRTABLE_BASE_MUSIQUE, les tables musique sont cherchées dans la base des films.
-const baseMusique = () => env("AIRTABLE_BASE_MUSIQUE", env("AIRTABLE_BASE_ID"));
 const TABLE_ARTISTES = "ARTISTES";
 const TABLE_EX_MUSIQUE = "EXEMPLAIRES_MUSIQUE";
 const FAL = {
@@ -2307,7 +2091,7 @@ async function albumsParMbid(ids) {
   const uniques = [...new Set(ids.filter(cleAlbumValide))];
   for (let i = 0; i < uniques.length; i += 30) {
     const lot = uniques.slice(i, i + 30);
-    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map(conditionCle)), [FAL.titre, FAL.idMb, FAL.idDeezer, FAL.exemplaires], baseMusique());
+    const recs = await chercherTout(TABLE_ALBUMS, ouFormule(lot.map(conditionCle)), [FAL.titre, FAL.idMb, FAL.idDeezer, FAL.exemplaires]);
     for (const r of recs) {
       const v = { albumId: r.id, titre: r.fields[FAL.titre], exIds: r.fields[FAL.exemplaires] || [] };
       if (r.fields[FAL.idMb]) res.set(r.fields[FAL.idMb], v);
@@ -2321,7 +2105,7 @@ async function supportsDesExemplaires(exIds) {
   const parId = new Map();
   for (let i = 0; i < exIds.length; i += 40) {
     const lot = exIds.slice(i, i + 40);
-    const recs = await chercherTout(TABLE_EX_MUSIQUE, ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)), [FEM.support, FEM.emplacement], baseMusique());
+    const recs = await chercherTout(TABLE_EX_MUSIQUE, ouFormule(lot.map((id) => `RECORD_ID()=${chaineFormule(id)}`)), [FEM.support, FEM.emplacement]);
     for (const r of recs) parId.set(r.id, { support: r.fields[FEM.support] || null, emplacement: r.fields[FEM.emplacement] || null });
   }
   return parId;
@@ -2576,7 +2360,7 @@ function releaseDepuisDeezer(a) {
 }
 
 // ----- /musique-analyser-photo : pochette, dos du boîtier ou tranches, lus par OpenAI -----
-// Même quota journalier que les photos de films (compteur partagé). N'écrit rien dans Airtable.
+// Même quota journalier que les photos de films (compteur partagé). N'écrit rien dans la base.
 const CD_PHOTO_MAX = 15; // disques retenus par photo (chaque disque = 1 appel MusicBrainz, à 1 par seconde)
 const SCHEMA_PHOTO_CD = {
   type: "object",
@@ -2715,7 +2499,7 @@ function pistesTexte(media) {
 }
 
 // Artistes : une lecture pour tout le lot, puis création groupée de ceux qui manquent.
-// credits : liste d'« artist-credit » MusicBrainz ; renvoie Map(MBID artiste → identifiant Airtable).
+// credits : liste d'« artist-credit » MusicBrainz ; renvoie Map(MBID artiste → identifiant de la fiche ARTISTES).
 const cleArtiste = (c) => (c && c.artist ? (MBID.test(c.artist.id || "") ? c.artist.id : c.artist.name ? "nom:" + c.artist.name.toLowerCase() : null) : null);
 async function idsArtistes(credits) {
   const parMbid = new Map();
@@ -2728,26 +2512,26 @@ async function idsArtistes(credits) {
   const noms = [...parNom.keys()];
   for (let i = 0; i < noms.length; i += 30) {
     const lot = noms.slice(i, i + 30);
-    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((k) => `LOWER({${FAR.nom}})=${chaineFormule(k.slice(4))}`)), [FAR.nom], baseMusique());
+    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((k) => `LOWER({${FAR.nom}})=${chaineFormule(k.slice(4))}`)), [FAR.nom]);
     for (const r of recs) ids.set("nom:" + String(r.fields[FAR.nom] || "").toLowerCase(), r.id);
   }
   const nomsManquants = noms.filter((k) => !ids.has(k));
-  const creesNoms = await creerLot(TABLE_ARTISTES, nomsManquants.map((k) => ({ [FAR.nom]: parNom.get(k) })), baseMusique());
+  const creesNoms = await creerLot(TABLE_ARTISTES, nomsManquants.map((k) => ({ [FAR.nom]: parNom.get(k) })));
   nomsManquants.forEach((k, i) => ids.set(k, creesNoms[i].id));
   const mbids = [...parMbid.keys()];
   for (let i = 0; i < mbids.length; i += 30) {
     const lot = mbids.slice(i, i + 30);
-    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((id) => `{${FAR.idMb}}=${chaineFormule(id)}`)), [FAR.idMb], baseMusique());
+    const recs = await chercherTout(TABLE_ARTISTES, ouFormule(lot.map((id) => `{${FAR.idMb}}=${chaineFormule(id)}`)), [FAR.idMb]);
     for (const r of recs) ids.set(r.fields[FAR.idMb], r.id);
   }
   const manquants = mbids.filter((id) => !ids.has(id));
-  const crees = await creerLot(TABLE_ARTISTES, manquants.map((id) => ({ [FAR.nom]: id === ARTISTES_DIVERS ? "Artistes divers" : parMbid.get(id), [FAR.idMb]: id })), baseMusique());
+  const crees = await creerLot(TABLE_ARTISTES, manquants.map((id) => ({ [FAR.nom]: id === ARTISTES_DIVERS ? "Artistes divers" : parMbid.get(id), [FAR.idMb]: id })));
   manquants.forEach((id, i) => ids.set(id, crees[i].id));
   return ids;
 }
 
-// Import groupé : MusicBrainz est relu pour chaque album (1 requête par seconde), mais Airtable ne reçoit
-// qu'une poignée d'appels pour tout le lot (lectures groupées, créations par 10).
+// Import groupé : MusicBrainz est relu pour chaque album (1 requête par seconde), mais la base ne reçoit
+// qu'une poignée de requêtes pour tout le lot (lectures et créations groupées).
 async function importerCd(session, corps) {
   exigerAdmin(session);
   if (!Array.isArray(corps.elements) || !corps.elements.length) throw new HttpError(400, "Rien à importer");
@@ -2802,7 +2586,7 @@ async function importerCd(session, corps) {
       exemplaires.push({ k, e, r, rg });
     }
 
-    // 3) Nouveaux albums : artistes (1 lecture + 1 création groupée), puis albums 10 par appel.
+    // 3) Nouveaux albums : artistes (1 lecture + 1 création groupée), puis albums.
     const artistes = await idsArtistes([...aCreer.values()].map((r) => r["artist-credit"] || []));
     const nouveaux = [];
     for (const [rg, r] of aCreer) {
@@ -2829,7 +2613,7 @@ async function importerCd(session, corps) {
         [FAL.pistes]: pistes.texte || undefined,
         [FAL.duree]: pistes.minutes || undefined,
         ...(r.deezerId ? { [FAL.idDeezer]: r.deezerId } : { [FAL.idMb]: rg }),
-        // Pochette de l'édition si elle existe, sinon celle de l'album (Airtable en fait une copie, Neon garde l'adresse).
+        // Pochette de l'édition si elle existe, sinon celle de l'album.
         [FAL.pochette]: r.deezerId
           ? r.pochetteDeezer ? [{ url: r.pochetteDeezer }] : undefined
           : [{ url: r["cover-art-archive"] && r["cover-art-archive"].front ? `https://coverartarchive.org/release/${r.id}/front-500` : pochetteRg(rg, 500) }],
@@ -2837,10 +2621,10 @@ async function importerCd(session, corps) {
       for (const c of Object.keys(champs)) if (champs[c] === undefined || champs[c] === null || (Array.isArray(champs[c]) && !champs[c].length)) delete champs[c];
       nouveaux.push({ rg, champs });
     }
-    const albums = await creerLot(TABLE_ALBUMS, nouveaux.map((n) => n.champs), baseMusique());
+    const albums = await creerLot(TABLE_ALBUMS, nouveaux.map((n) => n.champs));
     nouveaux.forEach((n, i) => existants.set(n.rg, { albumId: albums[i].id, titre: n.champs[FAL.titre], exIds: [], cree: true }));
 
-    // 4) Exemplaires, 10 par appel.
+    // 4) Exemplaires.
     const recs = await creerLot(TABLE_EX_MUSIQUE, exemplaires.map(({ e, r, rg }) => {
       const album = existants.get(rg);
       return {
@@ -2853,7 +2637,7 @@ async function importerCd(session, corps) {
         ...(e.emplacement ? { [FEM.emplacement]: e.emplacement } : {}),
         [FEM.notes]: `Ajouté depuis l'app le ${jour}${r.deezerId ? " (fiche Deezer)" : ""}`,
       };
-    }), baseMusique());
+    }));
     const vus = new Set();
     exemplaires.forEach(({ k, e, rg }, i) => {
       const album = existants.get(rg);
@@ -2871,9 +2655,9 @@ async function importerCd(session, corps) {
 async function catalogueMusique() {
   // Gardé 2 min en cache (vidé par un import) : ouvrir l'onglet plusieurs fois ne coûte pas 3 appels à chaque fois.
   const [albums, artistes, exemplaires] = await enCache("musique:catalogue", 2 * 60000, () => Promise.all([
-    chercherTout(TABLE_ALBUMS, "", [FAL.titre, FAL.artistes, FAL.annee, FAL.pochette, FAL.genres, FAL.type, FAL.label, FAL.pistes, FAL.duree, FAL.tags, FAL.exemplaires], baseMusique()),
-    chercherTout(TABLE_ARTISTES, "", [FAR.nom], baseMusique()),
-    chercherTout(TABLE_EX_MUSIQUE, "", [FEM.support, FEM.emplacement, FEM.edition, FEM.pretA], baseMusique()),
+    chercherTout(TABLE_ALBUMS, "", [FAL.titre, FAL.artistes, FAL.annee, FAL.pochette, FAL.genres, FAL.type, FAL.label, FAL.pistes, FAL.duree, FAL.tags, FAL.exemplaires]),
+    chercherTout(TABLE_ARTISTES, "", [FAR.nom]),
+    chercherTout(TABLE_EX_MUSIQUE, "", [FEM.support, FEM.emplacement, FEM.edition, FEM.pretA]),
   ]));
   const nomDe = new Map(artistes.map((a) => [a.id, a.fields[FAR.nom] || ""]));
   const exDe = new Map(exemplaires.map((x) => [x.id, x.fields]));
@@ -2886,7 +2670,7 @@ async function catalogueMusique() {
         titre: f[FAL.titre] || "",
         artistes: (f[FAL.artistes] || []).map((id) => nomDe.get(id)).filter(Boolean),
         annee: f[FAL.annee] || null,
-        pochette: p ? (p.thumbnails && p.thumbnails.large && p.thumbnails.large.url) || p.url : null,
+        pochette: p ? p.url : null,
         genres: f[FAL.genres] || [],
         tags: f[FAL.tags] || [],
         type: f[FAL.type] || null,
@@ -2904,4 +2688,4 @@ async function catalogueMusique() {
 }
 
 // Exporté pour les tests uniquement.
-export const _interne = { viderCache: () => cache.clear(), appelsAirtable: () => appelsAirtable, nomsPersonnes, genresDemandes, formuleVersSql, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };
+export const _interne = { viderCache: () => cache.clear(), NEON_TABLES, nomSql, nomsPersonnes, genresDemandes, formuleVersSql, signer, chaineFormule, verifierJetonGoogle, cacheCles: () => cacheCles, similarite, scorer, raccourcis, genresMusique, typeAlbum, lucene };
