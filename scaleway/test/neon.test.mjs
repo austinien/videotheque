@@ -256,3 +256,24 @@ test("copie des films : ne vide jamais la CDthèque", async () => {
   assert.equal((await copier()).total.FILMS, 233);
   assert.equal((await db.query(`select 1 from "ARTISTES"`)).rows.length, 1);
 });
+
+test("foyers : colonne ajoutée au premier enregistrement, réglage réservé à l'admin", async () => {
+  await db.exec(`alter table "MEMBRES" drop column "Foyer"`); // la base actuelle, copiée avant les foyers
+  let r = await appel("foyers");
+  assert.equal(r.statut, 200);
+  assert.equal(r.monFoyer, null);
+  assert.deepEqual(r.membres, [{ id: JULIEN, prenom: "Julien", foyer: "" }, { id: TOM, prenom: "Tom", foyer: "" }]);
+  assert.equal((await appel("recommandation", { demande: "un film tendu", filtres: { monFoyer: true } })).statut, 200);
+
+  assert.equal((await appel("foyers", { membre: JULIEN, foyer: "Paris" }, A_JULIEN)).statut, 403);
+  assert.equal((await appel("foyers", { membre: ALIEN, foyer: "Paris" })).statut, 400);
+  assert.equal((await appel("foyers", { membre: JULIEN, foyer: "x".repeat(41) })).statut, 400);
+
+  r = await appel("foyers", { membre: JULIEN, foyer: "  Paris " });
+  assert.equal(r.membres[0].foyer, "Paris");
+  r = await appel("foyers", undefined, A_JULIEN);
+  assert.deepEqual(r, { statut: 200, monFoyer: "Paris" }); // pas la liste des membres
+  r = await appel("foyers", { membre: JULIEN, foyer: "" });
+  assert.equal(r.membres[0].foyer, "");
+  assert.equal((await db.query(`select "Prénom" from "MEMBRES" where id = $1`, [JULIEN])).rows[0]["Prénom"], "Julien");
+});

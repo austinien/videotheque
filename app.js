@@ -47,11 +47,17 @@ function afficherApp(membre) {
   $("bloc-ajout-cd").hidden = !membre.admin;
   $("btn-copie-neon").hidden = !membre.copieNeon;
   choisirOnglet(localStorage.getItem(CLE_ONGLET) === "musique" ? "musique" : "films");
+  chargerFiltres();
+  chargerFoyers();
 }
 
 function deconnecterLocalement(texte) {
   localStorage.removeItem(CLE_JETON);
   membreConnecte = null;
+  monFoyer = null;
+  $("films-avis").replaceChildren();
+  message("msg-avis", "");
+  dessinerFoyers({});
   membresImport = []; // le propriétaire par défaut dépend de la personne connectée
   $("bloc-proprietaire").hidden = true;
   catalogueMusique = null;
@@ -103,6 +109,77 @@ function dessinerBoutonGoogle() {
 }
 document.addEventListener("theme-change", dessinerBoutonGoogle);
 
+// ---------- Filtres (NAS, mon foyer) ----------
+// Retenus sur cet appareil, pour chaque personne. Le serveur déduit le foyer de la session.
+let monFoyer = null; // nom de mon foyer, ou null si je n'en ai pas
+const cleFiltres = () => "videotheque.filtres." + (membreConnecte ? membreConnecte.id : "");
+
+function filtresActifs() {
+  return { nas: $("filtre-nas").checked, monFoyer: !!monFoyer && $("filtre-foyer").checked };
+}
+function resumerFiltres() {
+  const f = filtresActifs();
+  $("resume-filtres").textContent = [f.nas ? "avec le NAS" : "sans le NAS", f.monFoyer ? "foyer " + monFoyer : null].filter(Boolean).join(" · ");
+}
+function chargerFiltres() {
+  let f = {};
+  try { f = JSON.parse(localStorage.getItem(cleFiltres())) || {}; } catch {}
+  $("filtre-nas").checked = f.nas === true;
+  $("filtre-foyer").checked = f.monFoyer === true;
+  resumerFiltres();
+}
+for (const id of ["filtre-nas", "filtre-foyer"]) $(id).addEventListener("change", () => {
+  localStorage.setItem(cleFiltres(), JSON.stringify({ nas: $("filtre-nas").checked, monFoyer: $("filtre-foyer").checked }));
+  resumerFiltres();
+  if ($("films-avis").childElementCount || $("msg-avis").childElementCount) chercherFilmAvis();
+});
+
+// Mon foyer, et pour l'administrateur le réglage de chacun. Avec un ancien serveur, tout reste masqué.
+async function chargerFoyers() {
+  const pour = membreConnecte;
+  try {
+    const r = await api("/foyers");
+    if (membreConnecte === pour) dessinerFoyers(r);
+  } catch {
+    if (membreConnecte === pour) dessinerFoyers({});
+  }
+}
+function dessinerFoyers(r) {
+  monFoyer = r.monFoyer || null;
+  $("bloc-filtre-foyer").hidden = !monFoyer;
+  $("libelle-filtre-foyer").textContent = monFoyer ? "Seulement mon foyer (" + monFoyer + ")" : "";
+  resumerFiltres();
+  const membres = r.membres || [];
+  $("bloc-foyers").hidden = !membres.length;
+  $("noms-foyers").replaceChildren(...[...new Set(membres.map((m) => m.foyer).filter(Boolean))].map((nom) => el("option", { value: nom })));
+  $("lignes-foyers").replaceChildren(...membres.map((m) => {
+    const champ = el("input", { maxLength: 40, placeholder: "Ex. Maison", autocomplete: "off", value: m.foyer });
+    champ.setAttribute("list", "noms-foyers");
+    champ.dataset.membre = m.id;
+    champ.dataset.avant = m.foyer;
+    return el("label", { class: "ligne-foyer" }, m.prenom, champ);
+  }));
+}
+$("btn-foyers").addEventListener("click", async () => {
+  const changes = [...$("lignes-foyers").querySelectorAll("input")].filter((c) => c.value.trim() !== c.dataset.avant);
+  if (!changes.length) return message("msg-foyers", "Rien à enregistrer.");
+  $("btn-foyers").disabled = true;
+  message("msg-foyers", "Enregistrement…");
+  try {
+    let r;
+    for (const c of changes) {
+      r = await api("/foyers", { methode: "POST", corps: { membre: c.dataset.membre, foyer: c.value.trim() } });
+      c.dataset.avant = c.value.trim();
+    }
+    dessinerFoyers(r);
+    message("msg-foyers", "Foyers enregistrés.", true);
+  } catch (e) {
+    message("msg-foyers", e.message);
+  } finally {
+    $("btn-foyers").disabled = false;
+  }
+});
+
 // ---------- Recommandation ----------
 $("chercher").addEventListener("click", async () => {
   const texte = $("demande").value.trim();
@@ -116,7 +193,7 @@ $("chercher").addEventListener("click", async () => {
   $("chargement").hidden = false;
   $("chercher").disabled = true;
   try {
-    afficherRecommandation(await api("/recommandation", { methode: "POST", corps: { demande: texte } }));
+    afficherRecommandation(await api("/recommandation", { methode: "POST", corps: { demande: texte, filtres: filtresActifs() } }));
   } catch (e) {
     $("resultat").className = "";
     $("resultat").textContent = e.message || "Impossible de contacter la vidéothèque.";
@@ -365,14 +442,19 @@ function blocFamille(film) {
       a.commentaire ? el("div", { class: "avis-commentaire", textContent: "« " + a.commentaire + " »" }) : null)));
 }
 
-async function chercherFilmAvis() {
+// tout : cherche aussi dans ce que les filtres masquent (« Afficher quand même »).
+async function chercherFilmAvis(tout = false) {
   const q = $("titre-avis").value.trim();
   if (q.length < 2) return message("msg-avis", "Tape au moins 2 lettres du titre.");
   message("msg-avis", "");
   $("btn-chercher-film").disabled = true;
   try {
-    const r = await api("/chercher-film", { methode: "POST", corps: { q } });
-    if (!r.films.length) message("msg-avis", "Aucun film de la vidéothèque ne correspond.");
+    const r = await api("/chercher-film", { methode: "POST", corps: tout ? { q } : { q, filtres: filtresActifs() } });
+    if (r.masques) {
+      const voir = el("button", { type: "button", class: "discret petit", textContent: "Afficher quand même" });
+      voir.addEventListener("click", () => chercherFilmAvis(true));
+      $("msg-avis").replaceChildren(r.masques > 1 ? r.masques + " films masqués par tes filtres. " : "1 film masqué par tes filtres. ", voir);
+    } else if (!r.films.length) message("msg-avis", "Aucun film de la vidéothèque ne correspond.");
     $("films-avis").replaceChildren(...r.films.map((f) => {
       const img = f.affiche ? el("img", { alt: "Affiche de " + f.titre, src: f.affiche, loading: "lazy" }) : el("div", { class: "sans-affiche", textContent: "🎬" });
       const infos = [f.annee, f.serie ? "Série" : null].filter(Boolean).join(" · ");
@@ -391,7 +473,7 @@ async function chercherFilmAvis() {
     $("btn-chercher-film").disabled = false;
   }
 }
-$("btn-chercher-film").addEventListener("click", chercherFilmAvis);
+$("btn-chercher-film").addEventListener("click", () => chercherFilmAvis());
 $("titre-avis").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); chercherFilmAvis(); } });
 
 // ---------- Compte ----------

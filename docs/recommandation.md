@@ -48,3 +48,7 @@ Corrections (**en service** : environ 8 secondes mesurées par Thomas au lieu d'
 - règles et catalogue au début, puis personne, avis et demande : OpenAI garde le début en mémoire 30 min ;
 - le catalogue et les règles de choix sont les mêmes : aucun film ni résumé n'est retiré ;
 - une ligne « Reco : lecture … ms, IA … ms » dans les journaux Scaleway, sans la demande ni les avis.
+
+## Films du NAS et foyers
+
+La recommandation reste sur les DVD / Blu-ray par défaut. Les filtres « NAS » et « mon foyer » sont décrits dans [filtres-foyers.md](filtres-foyers.md).
