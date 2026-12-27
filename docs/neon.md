@@ -62,7 +62,7 @@ Supprimer la variable `STOCKAGE`, puis Deploy : l'app relit Airtable, dans l'ét
 ## Limites connues
 
 - L'ancien moteur `RECO_MOTEUR=make` lit Airtable : après la bascule, il ne voit plus les nouveaux films.
-- L'offre gratuite de Neon ne garde que 6 h d'historique. Une sauvegarde régulière reste à prévoir ; la base Airtable garde l'état du jour de la copie.
+- L'offre gratuite de Neon ne garde que 6 h d'historique. La sauvegarde quotidienne vers le NAS est décrite dans [sauvegarde.md](sauvegarde.md).
 
 ## Tests
 
