@@ -17,6 +17,7 @@ let tables, appelsOpenAI, reponseOpenAI, appelsMake, appelsExternes = [], omdbQu
 function evaluer(formule, id, f) {
   if (!formule) return true;
   if (formule === "AND(NOT({À enrichir}),NOT({À vérifier}))") return !f["À enrichir"] && !f["À vérifier"];
+  if (formule === "NOT({À vérifier})") return !f["À vérifier"];
   const k = /^\{Clé\}=("(?:[^"\\]|\\.)*")$/.exec(formule);
   if (k) return f["Clé"] === JSON.parse(k[1]);
   const conds = /^OR\((.*)\)$/.test(formule) ? formule.slice(3, -1).split(",") : [formule];
@@ -73,6 +74,7 @@ const ID = (s) => "rec" + s.padEnd(14, "0");
 const TOM = ID("tom"), JULIEN = ID("julien"), M_TOM = ID("mtom"), M_JULIEN = ID("mjulien");
 const G_ACTION = ID("gaction"), G_THRILLER = ID("gthriller"), G_HORREUR = ID("ghorreur"), G_COMEDIE = ID("gcomedie");
 const HEAT = ID("heat"), MADMAX = ID("madmax"), CRASH = ID("crash"), RING = ID("ring"), AMOUR = ID("amour"), BROUILLON = ID("brouillon");
+const NAS_SEUL = ID("nasseul"), NAS_VIEUX = ID("nasvieux");
 const PACINO = ID("pacino"), DENIRO = ID("deniro"), MANN = ID("mann"), HARDY = ID("hardy");
 
 
@@ -119,6 +121,14 @@ beforeEach(async () => {
       [RING]: { Titre: "Ring", "Année": 1998, "Durée": 96, Genres: [G_HORREUR] },
       [AMOUR]: { Titre: "Amour & Amnésie", "Année": 2004, "Durée": 99, Genres: [G_COMEDIE] },
       [BROUILLON]: { Titre: "Brouillon", Genres: [G_ACTION], "À vérifier": true },
+      [NAS_SEUL]: { Titre: "Fichier du NAS", "Année": 2001, Genres: [G_ACTION], "À enrichir": true, Synopsis: "Un synopsis TMDb très long ".repeat(20) },
+      [NAS_VIEUX]: { Titre: "Ancien film passé au NAS", "Année": 1990, Genres: [G_ACTION], "Résumé IA": "Ancienne fiche." },
+    },
+    EXEMPLAIRES: {
+      [ID("ex1")]: { Film: [HEAT], Support: "DVD" },
+      [ID("ex2")]: { Film: [HEAT], Support: "NAS" },
+      [ID("ex3")]: { Film: [NAS_SEUL], Support: "NAS" },
+      [ID("ex4")]: { Film: [NAS_VIEUX], Support: "NAS" },
     },
     AVIS: {
       [ID("a1")]: { Membre: [M_TOM], Film: [MADMAX], Vu: true, "Note personnelle /10": 9 },
@@ -415,4 +425,25 @@ test("vitesse : réflexion courte, et début du texte identique d'une demande et
   assert.ok(commun.includes("FILMS DISPONIBLES") && commun.includes("Heat"));
   assert.ok(b.startsWith(commun));
   assert.ok(!commun.includes("ce soir"));
+});
+
+test("NAS : exclu par défaut, ajouté avec « NAS aussi » (synopsis raccourci si pas de résumé IA)", async () => {
+  reponseOpenAI = { intro: "", choix: [{ id: NAS_SEUL, raison: "r" }, { id: HEAT, raison: "r" }] };
+  const jeton = jetonPour(TOM);
+  let r = lire(await appel("recommandation", { jeton, corps: { demande: "un film d'action" } }));
+  let consigne = appelsOpenAI.at(-1).input[0].content[0].text;
+  assert.ok(!consigne.includes(NAS_SEUL) && !consigne.includes(NAS_VIEUX), "fichiers NAS seuls absents par défaut");
+  assert.ok(consigne.includes(HEAT), "un film en DVD et en NAS reste proposé");
+  assert.deepEqual(r.films.map((f) => f.id), [HEAT]);
+
+  r = lire(await appel("recommandation", { jeton, corps: { demande: "un film d'action", nas: true } }));
+  consigne = appelsOpenAI.at(-1).input[0].content[0].text;
+  assert.ok(consigne.includes(NAS_SEUL) && consigne.includes(NAS_VIEUX));
+  const ligne = consigne.split("\n").find((l) => l.startsWith(NAS_SEUL));
+  assert.ok(ligne.includes("Un synopsis TMDb") && ligne.length < 300, "synopsis tronqué : " + ligne.length);
+  assert.deepEqual(r.films.map((f) => f.id), [NAS_SEUL, HEAT]);
+
+  // « nas » doit être exactement true
+  await appel("recommandation", { jeton, corps: { demande: "un film d'action", nas: "oui" } });
+  assert.ok(!appelsOpenAI.at(-1).input[0].content[0].text.includes(NAS_SEUL));
 });

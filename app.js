@@ -116,7 +116,7 @@ $("chercher").addEventListener("click", async () => {
   $("chargement").hidden = false;
   $("chercher").disabled = true;
   try {
-    afficherRecommandation(await api("/recommandation", { methode: "POST", corps: { demande: texte } }));
+    afficherRecommandation(await api("/recommandation", { methode: "POST", corps: { demande: texte, nas: $("nas-aussi").checked } }));
   } catch (e) {
     $("resultat").className = "";
     $("resultat").textContent = e.message || "Impossible de contacter la vidéothèque.";

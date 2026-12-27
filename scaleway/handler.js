@@ -751,7 +751,8 @@ async function recommander(session, corps) {
 
   // Moteur par défaut : la fonction elle-même (catalogue complet + OpenAI). Make reste en secours (RECO_MOTEUR=make).
   if (env("RECO_MOTEUR") === "make" || !env("OPENAI_API_KEY")) return recommanderViaMake(session, demande);
-  return recommanderInterne(session, demande);
+  // « NAS aussi » : choix explicite de la personne, sinon DVD / Blu-ray seulement (texte envoyé à l'IA ~2,5× plus long).
+  return recommanderInterne(session, demande, corps.nas === true);
 }
 
 async function recommanderViaMake(session, demande) {
@@ -781,7 +782,31 @@ const FA = {
   priorite: "À voir en priorité", revoir: "À revoir", commentaire: "Commentaire",
 };
 const RECO_FILMS_MAX = 9; // l'interface en montre 3, puis « Afficher plus »
-const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.noteImdb, FF.resumeIa, FF.type, FF.realisateurs, FF.acteurs];
+const champsCatalogue = () => [FF.titre, FF.annee, FF.duree, FF.genres, FF.tags, FF.noteTmdb, FF.noteImdb, FF.resumeIa, FF.synopsis, FF.type, FF.realisateurs, FF.acteurs, FF.aEnrichir];
+const SUPPORT_NAS = "NAS"; // fichiers du NAS, importés à part : hors des recommandations sauf « NAS aussi »
+const RESUME_NAS_MAX = 160; // fiches sans résumé IA (NAS) : début du synopsis, court pour limiter le coût
+
+// Films du catalogue selon le choix « NAS aussi ».
+// Sans NAS : comme avant (fiches complètes), moins les films qui n'existent qu'en fichier NAS.
+// Avec NAS : on ajoute les films du NAS, même si leur fiche n'a pas encore de tags ni de résumé IA.
+function filmsReco(films, supportsParFilm, inclureNas) {
+  return films.filter((f) => {
+    const supports = supportsParFilm.get(f.id) || [];
+    const aNas = supports.includes(SUPPORT_NAS);
+    const nasSeul = aNas && supports.every((s) => s === SUPPORT_NAS);
+    if (inclureNas) return !f.fields[FF.aEnrichir] || aNas;
+    return !f.fields[FF.aEnrichir] && !nasSeul;
+  });
+}
+async function supportsParFilm() {
+  const ex = await chercherTout(TABLE_EXEMPLAIRES, "", [FE.film, FE.support]);
+  const m = new Map();
+  for (const e of ex) for (const fid of e.fields[FE.film] || []) {
+    if (!m.has(fid)) m.set(fid, []);
+    if (e.fields[FE.support]) m.get(fid).push(e.fields[FE.support]);
+  }
+  return m;
+}
 // Notes publiques affichées sur les cartes (null si inconnues).
 const notesPubliques = (x) => ({
   imdb: typeof x[FF.noteImdb] === "number" ? x[FF.noteImdb] : null,
@@ -848,16 +873,18 @@ const SCHEMA_RECO = {
   },
 };
 
-async function recommanderInterne(session, demande) {
+async function recommanderInterne(session, demande, inclureNas = false) {
   const prenom = texteChamp(session.acces.fields[F.prenom]);
   const membreId = texteChamp(session.acces.fields["Membre"]); // lien ACCES → MEMBRES, vient de la session
   // Catalogue et genres gardés 5 min en cache (vidé par un import) ; les avis sont toujours relus.
   const debut = Date.now();
-  const [films, genres, avis] = await Promise.all([
-    enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `AND(NOT({${FF.aEnrichir}}),NOT({${FF.aVerifier}}))`, champsCatalogue())),
+  const [tous, supports, genres, avis] = await Promise.all([
+    enCache("films:catalogue", 5 * 60000, () => chercherTout(TABLE_FILMS, `NOT({${FF.aVerifier}})`, champsCatalogue())),
+    enCache("films:supports", 5 * 60000, supportsParFilm),
     enCache("films:genres", 5 * 60000, () => chercherTout(TABLE_GENRES, "", ["Genre"])),
     chercherTout(TABLE_AVIS, "", Object.values(FA)),
   ]);
+  const films = filmsReco(tous, supports, inclureNas);
   const nomGenre = new Map(genres.map((g) => [g.id, texteChamp(g.fields.Genre)]));
   const genresDe = (f) => (f.fields[FF.genres] || []).map((id) => nomGenre.get(id)).filter(Boolean);
   const avisParFilm = new Map();
@@ -883,7 +910,7 @@ async function recommanderInterne(session, demande) {
         `ambiance : ${(x[FF.tags] || []).join(", ") || "?"}`,
         x[FF.noteImdb] != null ? `IMDb ${x[FF.noteImdb]}/10` : "",
         x[FF.noteTmdb] != null ? `TMDb ${x[FF.noteTmdb]}/10` : "",
-        tronquer(x[FF.resumeIa], 320),
+        x[FF.resumeIa] ? tronquer(x[FF.resumeIa], 320) : tronquer(x[FF.synopsis], RESUME_NAS_MAX),
       ].filter(Boolean).join(" | ");
     })
     .join("\n");
@@ -961,7 +988,7 @@ ${inclus.size ? `Genre demandé : ${[...inclus].join(", ")}. Ne propose que des 
   // Journal Scaleway : où part le temps (jamais la demande ni les avis).
   const u = usage || {};
   console.log(
-    `Reco : lecture ${avantIa - debut} ms, IA ${apresIa - avantIa} ms, cartes ${Date.now() - apresIa} ms, ${candidats.length} films, ` +
+    `Reco${inclureNas ? " (NAS aussi)" : ""} : lecture ${avantIa - debut} ms, IA ${apresIa - avantIa} ms, cartes ${Date.now() - apresIa} ms, ${candidats.length} films, ` +
     `jetons ${u.input_tokens ?? "?"} dont ${(u.input_tokens_details || {}).cached_tokens ?? 0} en cache, sortie ${u.output_tokens ?? "?"} dont ${(u.output_tokens_details || {}).reasoning_tokens ?? 0} de réflexion`
   );
 
